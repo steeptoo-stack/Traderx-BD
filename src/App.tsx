@@ -1,24 +1,85 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatBDT, getUserToken, setUserToken } from './api';
-import type { AppNotification, Candle, PublicConfig, UserSessionData } from './types';
+import { Award, HelpCircle, Home, MessageSquare, User } from 'lucide-react';
+import { api, getUserToken, setUserToken } from './api';
+import {
+  aggregateCandlesByInterval,
+  DEFAULT_CANDLE_TIMEFRAME,
+  TIMEFRAME_SECONDS_MAP,
+} from './timeframes';
+import type {
+  AppNotification,
+  Candle,
+  CandleTimeframe,
+  PublicConfig,
+  SupportTicket,
+  UserSessionData,
+} from './types';
 import { TradingTerminal } from './components/TradingTerminal';
 import { DepositPage } from './components/DepositPage';
-import { WalletPage } from './components/WalletPage';
+import { WithdrawalPage } from './components/WithdrawalPage';
+import { ProfilePage } from './components/ProfilePage';
+import { SupportPage } from './components/SupportPage';
+import { RewardsPage } from './components/RewardsPage';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { AdminPortal } from './components/AdminPortal';
 import { UserAuthModal } from './components/UserAuthModal';
 
-type AppTab = 'TERMINAL' | 'DEPOSIT' | 'WALLETS' | 'NOTIFICATIONS' | 'ADMIN';
+type AppTab =
+  | 'HOME'
+  | 'SUPPORT'
+  | 'PROFILE'
+  | 'REWARDS'
+  | 'MESSAGES'
+  | 'DEPOSIT'
+  | 'WITHDRAW'
+  | 'ADMIN';
+
+interface CandleSeriesState {
+  candles: Candle[];
+  hasSufficientHistory: boolean;
+  loading?: boolean;
+}
+
+function getInitialTabFromPath(): AppTab {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+    return 'ADMIN';
+  }
+  return 'HOME';
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('TERMINAL');
+  const [activeTab, setActiveTab] = useState<AppTab>(getInitialTabFromPath);
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [livePrices, setLivePrices] = useState<Record<string, number>>({});
+  const [serverTimeOffsetSec, setServerTimeOffsetSec] = useState<number>(0);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('EUR/USD');
-  const [candlesBySymbol, setCandlesBySymbol] = useState<Record<string, Candle[]>>({});
+  const [selectedTimeframe, setSelectedTimeframe] = useState<CandleTimeframe>(
+    DEFAULT_CANDLE_TIMEFRAME
+  );
+  const [candlesByKey, setCandlesByKey] = useState<Record<string, CandleSeriesState>>({});
   const [userSession, setUserSession] = useState<UserSessionData | null>(null);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const navigateTab = useCallback((tab: AppTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      const targetPath = tab === 'ADMIN' ? '/admin' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ tab }, '', targetPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActiveTab(getInitialTabFromPath());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const fetchPublicConfig = useCallback(async () => {
     try {
@@ -37,24 +98,83 @@ export default function App() {
     if (!getUserToken()) {
       setUserSession(null);
       setNotifications([]);
+      setSupportTickets([]);
       return;
     }
     try {
-      const [me, notif] = await Promise.all([api.user.me(), api.user.getNotifications()]);
+      const [me, notif, sup] = await Promise.all([
+        api.user.me(),
+        api.user.getNotifications(),
+        api.user.getSupportTickets(),
+      ]);
       setUserSession(me);
       setNotifications(notif.notifications);
+      setSupportTickets(sup.tickets);
     } catch {
       setUserToken(null);
       setUserSession(null);
     }
   }, []);
 
-  const fetchCandlesForSymbol = useCallback(async (sym: string) => {
+  const handleLogout = useCallback(() => {
+    setUserToken(null);
+    setUserSession(null);
+    setNotifications([]);
+    setSupportTickets([]);
+    setAuthModalOpen(true);
+  }, []);
+
+  const fetchCandlesForSymbol = useCallback(async (sym: string, tf: CandleTimeframe) => {
+    const key = `${sym}:${tf}`;
+    setCandlesByKey((prev) => {
+      if (prev[key]) {
+        return { ...prev, [key]: { ...prev[key], loading: true } };
+      }
+      // Instant local preview from cached 5s base candles while full server series fetches
+      const base5s = prev[`${sym}:5s`]?.candles;
+      if (base5s && base5s.length > 0) {
+        const aggregated = aggregateCandlesByInterval(
+          base5s,
+          TIMEFRAME_SECONDS_MAP[tf],
+          200
+        );
+        return {
+          ...prev,
+          [key]: {
+            candles: aggregated,
+            hasSufficientHistory: aggregated.length >= 2,
+            loading: true,
+          },
+        };
+      }
+      return {
+        ...prev,
+        [key]: { candles: [], hasSufficientHistory: true, loading: true },
+      };
+    });
+
     try {
-      const res = await api.public.getCandles(sym);
-      setCandlesBySymbol((prev) => ({ ...prev, [sym]: res.candles }));
+      const res = await api.public.getCandles(sym, tf);
+      if (typeof res.serverTime === 'number') {
+        setServerTimeOffsetSec(res.serverTime - Math.floor(Date.now() / 1000));
+      }
+      setCandlesByKey((prev) => ({
+        ...prev,
+        [key]: {
+          candles: res.candles,
+          hasSufficientHistory: res.hasSufficientHistory,
+          loading: false,
+        },
+      }));
     } catch {
-      // handled cleanly
+      setCandlesByKey((prev) => ({
+        ...prev,
+        [key]: {
+          candles: prev[key]?.candles || [],
+          hasSufficientHistory: false,
+          loading: false,
+        },
+      }));
     }
   }, []);
 
@@ -74,11 +194,11 @@ export default function App() {
 
   useEffect(() => {
     if (selectedSymbol) {
-      fetchCandlesForSymbol(selectedSymbol);
+      fetchCandlesForSymbol(selectedSymbol, selectedTimeframe);
     }
-  }, [selectedSymbol, fetchCandlesForSymbol]);
+  }, [selectedSymbol, selectedTimeframe, fetchCandlesForSymbol]);
 
-  // Real-time WebSocket stream for live prices, candlesticks, and trade settlements
+  // Real-time WebSocket stream for live prices, multi-timeframe candlesticks, server clock, and trade settlements
   useEffect(() => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
@@ -89,18 +209,71 @@ export default function App() {
         if (msg.type === 'market:snapshot' && msg.prices) {
           setLivePrices(msg.prices);
         } else if (msg.type === 'market:tick' && Array.isArray(msg.updates)) {
+          if (typeof msg.serverTime === 'number') {
+            setServerTimeOffsetSec(msg.serverTime - Math.floor(Date.now() / 1000));
+          }
           const priceUpdates: Record<string, number> = {};
-          setCandlesBySymbol((prev) => {
+          setCandlesByKey((prev) => {
             const next = { ...prev };
             for (const u of msg.updates) {
               priceUpdates[u.symbol] = u.price;
-              const existing = next[u.symbol];
-              if (existing && existing.length > 0) {
-                const last = existing[existing.length - 1];
-                if (last.timestamp === u.candle.timestamp) {
-                  next[u.symbol] = [...existing.slice(0, -1), u.candle];
+              const prefix = `${u.symbol}:`;
+              for (const key of Object.keys(next)) {
+                if (!key.startsWith(prefix)) continue;
+                const tf = key.slice(prefix.length) as CandleTimeframe;
+                const intervalSec = TIMEFRAME_SECONDS_MAP[tf];
+                if (!intervalSec) continue;
+
+                const series = next[key];
+                const existing = series.candles;
+                const tickTs = u.candle.timestamp;
+                const bucketTs = Math.floor(tickTs / intervalSec) * intervalSec;
+
+                if (existing.length > 0) {
+                  const last = existing[existing.length - 1];
+                  if (last.timestamp === bucketTs) {
+                    const updatedCandle: Candle = {
+                      timestamp: bucketTs,
+                      open: last.open,
+                      high: Math.max(last.high, u.candle.high, u.price),
+                      low: Math.min(last.low, u.candle.low, u.price),
+                      close: u.price,
+                      volume: last.volume + 5,
+                    };
+                    next[key] = {
+                      ...series,
+                      candles: [...existing.slice(0, -1), updatedCandle],
+                    };
+                  } else if (bucketTs > last.timestamp) {
+                    const newCandle: Candle = {
+                      timestamp: bucketTs,
+                      open: last.close,
+                      high: Math.max(last.close, u.candle.high, u.price),
+                      low: Math.min(last.close, u.candle.low, u.price),
+                      close: u.price,
+                      volume: u.candle.volume,
+                    };
+                    const updatedList = [...existing.slice(-199), newCandle];
+                    next[key] = {
+                      ...series,
+                      candles: updatedList,
+                      hasSufficientHistory: updatedList.length >= 2,
+                    };
+                  }
                 } else {
-                  next[u.symbol] = [...existing.slice(-139), u.candle];
+                  const initialCandle: Candle = {
+                    timestamp: bucketTs,
+                    open: u.candle.open,
+                    high: Math.max(u.candle.high, u.price),
+                    low: Math.min(u.candle.low, u.price),
+                    close: u.price,
+                    volume: u.candle.volume,
+                  };
+                  next[key] = {
+                    ...series,
+                    candles: [initialCandle],
+                    hasSufficientHistory: false,
+                  };
                 }
               }
             }
@@ -124,36 +297,33 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0A0E17] text-slate-100 flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="border-b border-slate-800/80 bg-[#0D1320]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-element Brand Wordmark */}
+      {/* Compact 3-Zone Top Header Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0D1320]/95 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('TERMINAL')}
-            className="text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => navigateTab('HOME')}
+            className="text-base sm:text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
           >
             TRADERX BD
           </button>
 
-          {/* Zone 2: 5 concise single-line navigation links */}
-          <nav className="flex items-center gap-5 sm:gap-7 overflow-x-auto text-sm font-medium">
+          {/* Zone 2: Desktop Quick Links (mobile navigates via fixed bottom bar) */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {(
               [
-                { key: 'TERMINAL', label: 'Terminal' },
+                { key: 'HOME', label: 'Home' },
                 { key: 'DEPOSIT', label: 'Deposit' },
-                { key: 'WALLETS', label: 'Wallets' },
-                {
-                  key: 'NOTIFICATIONS',
-                  label: unreadNotifs > 0 ? `Alerts (${unreadNotifs})` : 'Alerts',
-                },
+                { key: 'WITHDRAW', label: 'Withdraw' },
+                { key: 'PROFILE', label: 'Profile' },
                 { key: 'ADMIN', label: 'Admin' },
               ] as const
             ).map((nav) => (
               <button
                 key={nav.key}
                 type="button"
-                onClick={() => setActiveTab(nav.key)}
+                onClick={() => navigateTab(nav.key)}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                   activeTab === nav.key
                     ? 'border-blue-500 text-slate-100'
@@ -165,21 +335,21 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
+          {/* Zone 3: Single Primary Action */}
           <div className="shrink-0">
             {userSession ? (
               <button
                 type="button"
-                onClick={() => setAuthModalOpen(true)}
-                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono font-semibold text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                onClick={() => navigateTab('DEPOSIT')}
+                className="px-4 py-2 min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0"
               >
-                {userSession.user.username} · {formatBDT(userSession.demoAccount.balance)}
+                Deposit
               </button>
             ) : (
               <button
                 type="button"
                 onClick={() => setAuthModalOpen(true)}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                className="px-4 py-2 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0"
               >
                 Sign In
               </button>
@@ -189,36 +359,27 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
-        {/* Environment & Compliance Strip (inside workspace, never in header) */}
-        {config?.compliance.platformNotice && activeTab !== 'ADMIN' && (
-          <div className="px-4 py-2.5 rounded-lg bg-[#111827] border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-            <span>{config.compliance.platformNotice}</span>
-            {userSession && (
-              <span className="font-mono tabular-nums text-slate-400">
-                Demo: {formatBDT(userSession.demoAccount.balance, true)} · Real:{' '}
-                {formatBDT(userSession.realWallet.balance, true)} (
-                {userSession.realWallet.is_unlocked && config.compliance.realMoneyEnabled
-                  ? 'Unlocked'
-                  : 'Locked'}
-                )
-              </span>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'TERMINAL' && config && (
+      <main
+        className={`flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 space-y-4 ${
+          activeTab !== 'ADMIN' ? 'pb-24' : 'pb-8'
+        }`}
+      >
+        {activeTab === 'HOME' && config && (
           <TradingTerminal
             assets={config.assets}
             livePrices={livePrices}
             limits={config.limits}
             compliance={config.compliance}
             userSession={userSession}
+            serverTimeOffsetSec={serverTimeOffsetSec}
             onRequireAuth={() => setAuthModalOpen(true)}
             onRefreshUser={fetchUserSession}
-            candlesBySymbol={candlesBySymbol}
+            candlesByKey={candlesByKey}
             selectedSymbol={selectedSymbol}
             onSelectSymbol={setSelectedSymbol}
+            selectedTimeframe={selectedTimeframe}
+            onSelectTimeframe={setSelectedTimeframe}
+            onNavigateDeposit={() => navigateTab('DEPOSIT')}
           />
         )}
 
@@ -230,24 +391,53 @@ export default function App() {
             userSession={userSession}
             onRequireAuth={() => setAuthModalOpen(true)}
             onRefreshUser={fetchUserSession}
+            onNavigateHome={() => navigateTab('HOME')}
           />
         )}
 
-        {activeTab === 'WALLETS' && config && (
-          <WalletPage
+        {activeTab === 'WITHDRAW' && config && (
+          <WithdrawalPage
             userSession={userSession}
             paymentMethods={config.paymentMethods}
             limits={config.limits}
             compliance={config.compliance}
             onRequireAuth={() => setAuthModalOpen(true)}
             onRefreshUser={fetchUserSession}
-            onNavigateDeposit={() => setActiveTab('DEPOSIT')}
+            onNavigateProfile={() => navigateTab('PROFILE')}
           />
         )}
 
-        {activeTab === 'NOTIFICATIONS' && (
+        {activeTab === 'PROFILE' && config && (
+          <ProfilePage
+            userSession={userSession}
+            compliance={config.compliance}
+            onRequireAuth={() => setAuthModalOpen(true)}
+            onRefreshUser={fetchUserSession}
+            onLogout={handleLogout}
+            onNavigateDeposit={() => navigateTab('DEPOSIT')}
+            onNavigateWithdraw={() => navigateTab('WITHDRAW')}
+            onNavigateAdmin={() => navigateTab('ADMIN')}
+          />
+        )}
+
+        {activeTab === 'SUPPORT' && (
+          <SupportPage
+            userSession={userSession}
+            onRequireAuth={() => setAuthModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'REWARDS' && (
+          <RewardsPage
+            userSession={userSession}
+            onRequireAuth={() => setAuthModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'MESSAGES' && (
           <NotificationsPanel
             notifications={notifications}
+            supportTickets={supportTickets}
             onMarkAllRead={async () => {
               await api.user.markNotificationRead();
               fetchUserSession();
@@ -256,6 +446,7 @@ export default function App() {
               await api.user.markNotificationRead(id);
               fetchUserSession();
             }}
+            onNavigateSupport={() => navigateTab('SUPPORT')}
           />
         )}
 
@@ -263,6 +454,48 @@ export default function App() {
           <AdminPortal onPublicConfigChanged={fetchPublicConfig} />
         )}
       </main>
+
+      {/* Fixed 5-Item Bottom Navigation Bar */}
+      {activeTab !== 'ADMIN' && (
+        <nav
+          aria-label="Primary bottom navigation"
+          className="fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-800/80"
+        >
+          <div className="max-w-3xl mx-auto h-full grid grid-cols-5">
+            {(
+              [
+                { key: 'HOME', label: 'Home', icon: Home },
+                { key: 'SUPPORT', label: 'Help', icon: HelpCircle },
+                { key: 'PROFILE', label: 'Profile', icon: User },
+                { key: 'REWARDS', label: 'Rewards', icon: Award },
+                {
+                  key: 'MESSAGES',
+                  label: unreadNotifs > 0 ? `Messages (${unreadNotifs})` : 'Messages',
+                  icon: MessageSquare,
+                },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => navigateTab(item.key)}
+                  className={`flex flex-col items-center justify-center gap-1 min-h-[48px] px-1 transition-colors ${
+                    isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="text-[11px] font-medium truncate max-w-full">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       <UserAuthModal
         open={authModalOpen}

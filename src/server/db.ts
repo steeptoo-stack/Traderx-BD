@@ -1,13 +1,29 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function resolveDataDir(): string {
+  const preferred = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  try {
+    if (!fs.existsSync(preferred)) {
+      fs.mkdirSync(preferred, { recursive: true });
+    }
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'traderx_bd_data');
+    if (!fs.existsSync(fallback)) {
+      fs.mkdirSync(fallback, { recursive: true });
+    }
+    return fallback;
+  }
 }
 
+const DATA_DIR = resolveDataDir();
 const DB_PATH = path.join(DATA_DIR, 'traderx_bd.sqlite');
 export const db = new Database(DB_PATH);
 
@@ -34,6 +50,7 @@ export function initDatabase() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_uid TEXT UNIQUE,
       username TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
@@ -52,6 +69,7 @@ export function initDatabase() {
       country TEXT NOT NULL DEFAULT 'Bangladesh',
       nid_number TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      avatar_data_url TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -135,6 +153,7 @@ export function initDatabase() {
       payment_method_id INTEGER NOT NULL REFERENCES payment_methods(id),
       payment_method_name TEXT NOT NULL,
       amount REAL NOT NULL,
+      sender_account TEXT NOT NULL DEFAULT '',
       transaction_id TEXT NOT NULL,
       screenshot_data_url TEXT,
       status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'INFO_REQUESTED')),
@@ -169,6 +188,7 @@ export function initDatabase() {
       payment_method_name TEXT NOT NULL,
       destination_account TEXT NOT NULL,
       amount REAL NOT NULL,
+      is_reserved INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
       admin_notes TEXT NOT NULL DEFAULT '',
       rejection_reason TEXT NOT NULL DEFAULT '',
@@ -296,39 +316,79 @@ export function initDatabase() {
       updated_by_admin_id INTEGER REFERENCES admin_users(id),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL DEFAULT 'GENERAL',
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'REPLIED', 'CLOSED')),
+      admin_reply TEXT NOT NULL DEFAULT '',
+      replied_by_admin_id INTEGER REFERENCES admin_users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
+  runSchemaMigrations();
   seedInitialData();
 }
 
-function seedInitialData() {
-  // 1. Admin Roles
-  const roleCount = (db.prepare('SELECT COUNT(*) as c FROM admin_roles').get() as { c: number }).c;
-  if (roleCount === 0) {
-    const insertRole = db.prepare(
-      'INSERT INTO admin_roles (name, description, permissions_json) VALUES (?, ?, ?)'
-    );
-    insertRole.run(
-      'SUPER_ADMIN',
-      'Full platform, financial, security, and compliance authority',
-      JSON.stringify(['*'])
-    );
-    insertRole.run(
-      'FINANCE_ADMIN',
-      'Deposit approvals, payment methods, QR codes, and balance adjustments',
-      JSON.stringify(['deposits', 'payments', 'balances', 'withdrawals', 'dashboard'])
-    );
-    insertRole.run(
-      'COMPLIANCE_ADMIN',
-      'KYC verification, audit logs, and real-money compliance checks',
-      JSON.stringify(['kyc', 'audit', 'users', 'dashboard'])
-    );
-    insertRole.run(
-      'SUPPORT_ADMIN',
-      'Read-only user, trade, and notification support operations',
-      JSON.stringify(['users:read', 'trades:read', 'notifications', 'dashboard'])
-    );
+function hasColumn(table: string, col: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return cols.some((c) => c.name === col);
+}
+
+function runSchemaMigrations() {
+  if (!hasColumn('users', 'account_uid')) {
+    db.exec('ALTER TABLE users ADD COLUMN account_uid TEXT');
   }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account_uid ON users(account_uid)');
+  db.prepare(
+    "UPDATE users SET account_uid = 'TXBD-' || (100000 + id) WHERE account_uid IS NULL OR account_uid = ''"
+  ).run();
+
+  if (!hasColumn('user_profiles', 'avatar_data_url')) {
+    db.exec("ALTER TABLE user_profiles ADD COLUMN avatar_data_url TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn('deposit_requests', 'sender_account')) {
+    db.exec("ALTER TABLE deposit_requests ADD COLUMN sender_account TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn('withdrawal_requests', 'is_reserved')) {
+    db.exec('ALTER TABLE withdrawal_requests ADD COLUMN is_reserved INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
+function seedInitialData() {
+  // 1. Admin Roles (upsert permissions cleanly so RBAC remains consistent across upgrades)
+  const upsertRole = db.prepare(`
+    INSERT INTO admin_roles (name, description, permissions_json)
+    VALUES (?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      description = excluded.description,
+      permissions_json = excluded.permissions_json
+  `);
+  upsertRole.run(
+    'SUPER_ADMIN',
+    'Full platform, financial, security, and compliance authority',
+    JSON.stringify(['*'])
+  );
+  upsertRole.run(
+    'FINANCE_ADMIN',
+    'Deposit approvals, payment methods, QR codes, withdrawals, and balance adjustments',
+    JSON.stringify(['deposits', 'payments', 'balances', 'withdrawals', 'users:read', 'dashboard'])
+  );
+  upsertRole.run(
+    'COMPLIANCE_ADMIN',
+    'KYC verification, audit logs, user status, and real-money compliance checks',
+    JSON.stringify(['kyc', 'audit', 'users', 'users:read', 'dashboard'])
+  );
+  upsertRole.run(
+    'SUPPORT_ADMIN',
+    'Read-only user, trade, and notification support operations',
+    JSON.stringify(['users:read', 'trades:read', 'notifications', 'dashboard'])
+  );
 
   // 2. System Settings
   const defaultSettings: Record<string, string> = {
@@ -345,6 +405,7 @@ function seedInitialData() {
     kyc_aml_enforced: 'false',
     ledger_audited: 'false',
     security_tested: 'false',
+    require_deposit_screenshot: 'false',
     platform_notice:
       'Demo Environment Active — Real-money trading and commercial payment processing remain disabled until legal authorization and verified business payment channels are active.',
   };
@@ -436,7 +497,7 @@ function seedInitialData() {
     ];
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const candleInterval = 10; // 10-second base candles
+    const candleInterval = 5; // 5-second base candles
     const currentBucket = Math.floor(nowSec / candleInterval) * candleInterval;
     const insertCandle = db.prepare(`
       INSERT INTO market_data (asset_id, timestamp, open, high, low, close, volume)
@@ -448,7 +509,7 @@ function seedInitialData() {
         const res = insertAsset.run(a.symbol, a.name, a.category, a.payout, a.base, a.vol);
         const assetId = Number(res.lastInsertRowid);
         let price = a.base;
-        for (let i = 120; i >= 0; i--) {
+        for (let i = 360; i >= 0; i--) {
           const ts = currentBucket - i * candleInterval;
           const open = price;
           const drift = (Math.random() - 0.498) * price * a.vol;
@@ -477,6 +538,7 @@ function seedInitialData() {
         )
         .run('trader123', 'trader123@traderxbd.demo', dummyHash, 'ACTIVE', 'DEMO_SANDBOX');
       const userId = Number(res.lastInsertRowid);
+      db.prepare('UPDATE users SET account_uid = ? WHERE id = ?').run(`TXBD-${100000 + userId}`, userId);
       db.prepare(
         'INSERT INTO user_profiles (user_id, full_name, phone, country) VALUES (?, ?, ?, ?)'
       ).run(userId, 'Demo Sandbox Trader', '01700000000', 'Bangladesh');

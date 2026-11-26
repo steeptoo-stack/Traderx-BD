@@ -9,6 +9,13 @@ import {
 } from '../db.ts';
 import { type AuthedRequest, requireUser, signToken } from '../auth.ts';
 import { marketEngine } from '../market.ts';
+import {
+  aggregateCandlesByInterval,
+  DEFAULT_CANDLE_TIMEFRAME,
+  isValidTimeframe,
+  type OHLCVCandle,
+  TIMEFRAME_SECONDS_MAP,
+} from '../../timeframes.ts';
 
 export const publicAndUserRouter = Router();
 
@@ -60,6 +67,7 @@ publicAndUserRouter.get('/config/public', (_req, res) => {
     compliance: {
       realMoneyEnabled: settings.real_money_enabled === 'true',
       realTradingEnabled: settings.real_trading_enabled === 'true',
+      requireDepositScreenshot: settings.require_deposit_screenshot === 'true',
       platformNotice: settings.platform_notice || '',
     },
     paymentMethods,
@@ -70,6 +78,13 @@ publicAndUserRouter.get('/config/public', (_req, res) => {
 
 publicAndUserRouter.get('/market/candles/:symbol', (req, res) => {
   const symbol = decodeURIComponent(req.params.symbol);
+  const rawTf = req.query.tf;
+  const timeframe = rawTf === undefined ? DEFAULT_CANDLE_TIMEFRAME : rawTf;
+  if (!isValidTimeframe(timeframe)) {
+    res.status(400).json({ error: 'Invalid candle timeframe.' });
+    return;
+  }
+
   const asset = db.prepare('SELECT * FROM assets WHERE symbol = ? AND is_active = 1').get(symbol) as
     | { id: number; symbol: string; name: string; payout_rate: number }
     | undefined;
@@ -77,16 +92,25 @@ publicAndUserRouter.get('/market/candles/:symbol', (req, res) => {
     res.status(404).json({ error: 'Asset not found.' });
     return;
   }
-  const candles = db
+
+  const intervalSeconds = TIMEFRAME_SECONDS_MAP[timeframe];
+  const rawRows = db
     .prepare(
-      'SELECT timestamp, open, high, low, close, volume FROM market_data WHERE asset_id = ? ORDER BY timestamp DESC LIMIT 140'
+      'SELECT timestamp, open, high, low, close, volume FROM market_data WHERE asset_id = ? ORDER BY timestamp ASC'
     )
-    .all(asset.id)
-    .reverse();
+    .all(asset.id) as OHLCVCandle[];
+
+  const candles = aggregateCandlesByInterval(rawRows, intervalSeconds, 200);
+  const hasSufficientHistory =
+    intervalSeconds <= 300 ? candles.length >= 2 : candles.length >= 2;
 
   res.json({
     asset,
     currentPrice: marketEngine.getCurrentPrice(asset.id),
+    timeframe,
+    intervalSeconds,
+    serverTime: Math.floor(Date.now() / 1000),
+    hasSufficientHistory,
     candles,
   });
 });
@@ -129,6 +153,7 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
       .prepare('INSERT INTO users (username, email, password_hash, last_login_at) VALUES (?, ?, ?, datetime(\'now\'))')
       .run(cleanUsername, cleanEmail, pwHash);
     userId = Number(uRes.lastInsertRowid);
+    db.prepare('UPDATE users SET account_uid = ? WHERE id = ?').run(`TXBD-${100000 + userId}`, userId);
 
     db.prepare(
       'INSERT INTO user_profiles (user_id, full_name, phone, country) VALUES (?, ?, ?, ?)'
@@ -252,16 +277,39 @@ publicAndUserRouter.get('/auth/me', requireUser, (req: AuthedRequest, res) => {
 
 publicAndUserRouter.put('/user/profile', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { fullName, phone, nidNumber, address, submitKyc } = req.body ?? {};
+  const { fullName, phone, country, nidNumber, address, avatarDataUrl, submitKyc } = req.body ?? {};
+
+  let sanitizedAvatar: string | null | undefined = undefined;
+  if (avatarDataUrl !== undefined) {
+    if (avatarDataUrl === '' || avatarDataUrl === null) {
+      sanitizedAvatar = '';
+    } else {
+      try {
+        sanitizedAvatar = sanitizeImageDataUrl(avatarDataUrl) || '';
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid profile image.' });
+        return;
+      }
+    }
+  }
+
   db.prepare(`
     UPDATE user_profiles
-    SET full_name = ?, phone = ?, nid_number = ?, address = ?, updated_at = datetime('now')
+    SET full_name = ?,
+        phone = ?,
+        country = COALESCE(?, country),
+        nid_number = ?,
+        address = ?,
+        avatar_data_url = COALESCE(?, avatar_data_url),
+        updated_at = datetime('now')
     WHERE user_id = ?
   `).run(
     typeof fullName === 'string' ? fullName.trim().slice(0, 120) : '',
     typeof phone === 'string' ? phone.trim().slice(0, 30) : '',
+    typeof country === 'string' && country.trim() ? country.trim().slice(0, 80) : null,
     typeof nidNumber === 'string' ? nidNumber.trim().slice(0, 40) : '',
     typeof address === 'string' ? address.trim().slice(0, 240) : '',
+    sanitizedAvatar === undefined ? null : sanitizedAvatar,
     userId
   );
 
@@ -270,10 +318,107 @@ publicAndUserRouter.put('/user/profile', requireUser, (req: AuthedRequest, res) 
     db.prepare(`
       INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
       VALUES ('ADMIN', 0, 'KYC_SUBMITTED', 'KYC Verification Submitted', ?)
-    `).run(`User ${req.user!.username} (#${userId}) submitted identity details for KYC review.`);
+    `).run(`User ${req.user!.username} (${req.user!.account_uid}) submitted identity details for KYC review.`);
   }
 
   res.json({ ok: true });
+});
+
+publicAndUserRouter.post('/user/change-password', requireUser, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const { currentPassword, newPassword } = req.body ?? {};
+
+  if (req.user!.is_demo_sandbox === 1) {
+    res.status(403).json({ error: 'Password changes are disabled on the shared demo sandbox account. Create your own account to manage passwords.' });
+    return;
+  }
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
+    res.status(400).json({ error: 'Current password and a new password (min 8 characters) are required.' });
+    return;
+  }
+
+  const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(userId) as
+    | { password_hash: string }
+    | undefined;
+
+  if (!row || !verifyPasswordSync(currentPassword, row.password_hash)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const nextHash = hashPasswordSync(newPassword);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, userId);
+
+  db.prepare(`
+    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+    VALUES ('USER', ?, 'SECURITY_ALERT', 'Password Updated', 'Your account password was changed successfully.')
+  `).run(userId);
+
+  res.json({ ok: true, message: 'Password updated successfully.' });
+});
+
+publicAndUserRouter.get('/user/rewards', requireUser, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const stats = db
+    .prepare(`
+      SELECT
+        COUNT(*) as totalTrades,
+        SUM(CASE WHEN status = 'WON' THEN 1 ELSE 0 END) as wonTrades,
+        COALESCE(SUM(amount), 0) as totalVolume
+      FROM demo_trades
+      WHERE user_id = ?
+    `)
+    .get(userId) as { totalTrades: number; wonTrades: number | null; totalVolume: number };
+
+  const approvedDeposits = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE user_id = ? AND status = 'APPROVED'")
+      .get(userId) as { c: number }
+  ).c;
+
+  res.json({
+    accountUid: req.user!.account_uid,
+    kycStatus: req.user!.kyc_status,
+    totalTrades: stats.totalTrades || 0,
+    wonTrades: stats.wonTrades || 0,
+    totalVolume: stats.totalVolume || 0,
+    approvedDeposits,
+  });
+});
+
+publicAndUserRouter.get('/user/support', requireUser, (req: AuthedRequest, res) => {
+  const tickets = db
+    .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 40')
+    .all(req.user!.id);
+  res.json({ tickets });
+});
+
+publicAndUserRouter.post('/user/support', requireUser, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const { category, subject, message } = req.body ?? {};
+  if (typeof subject !== 'string' || subject.trim().length < 3 || subject.trim().length > 120) {
+    res.status(400).json({ error: 'Please enter a support subject (3–120 characters).' });
+    return;
+  }
+  if (typeof message !== 'string' || message.trim().length < 8 || message.trim().length > 1500) {
+    res.status(400).json({ error: 'Please describe your question or issue (8–1500 characters).' });
+    return;
+  }
+
+  const cleanCat = typeof category === 'string' && category.trim() ? category.trim().slice(0, 40) : 'GENERAL';
+  const ins = db
+    .prepare('INSERT INTO support_tickets (user_id, category, subject, message, status) VALUES (?, ?, ?, ?, \'OPEN\')')
+    .run(userId, cleanCat, subject.trim(), message.trim());
+
+  db.prepare(`
+    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+    VALUES ('ADMIN', 0, 'SUPPORT_TICKET', ?, ?)
+  `).run(
+    `Support Ticket #${Number(ins.lastInsertRowid)}`,
+    `${req.user!.username} (${req.user!.account_uid}): ${subject.trim()}`
+  );
+
+  res.status(201).json({ ok: true, ticketId: Number(ins.lastInsertRowid) });
 });
 
 // ---------------------------------------------------------------------------
@@ -470,9 +615,16 @@ publicAndUserRouter.get('/trades', requireUser, (req: AuthedRequest, res) => {
 
 publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { walletType, paymentMethodId, amount, transactionId, screenshotDataUrl } = req.body ?? {};
+  const { walletType, paymentMethodId, amount, senderAccount, transactionId, screenshotDataUrl } = req.body ?? {};
 
-  const targetWallet: 'DEMO' | 'REAL' = walletType === 'REAL' ? 'REAL' : 'DEMO';
+  // Strictly enforce separation: Demo wallet NEVER receives deposits
+  if (walletType && walletType !== 'REAL') {
+    res.status(400).json({
+      error: 'Deposits are only permitted for the Real Wallet. Demo funds are virtual and kept separate.',
+    });
+    return;
+  }
+
   const parsedAmount = Number(amount);
   const minDeposit = getNumericSetting('min_deposit', 500);
   const maxDeposit = getNumericSetting('max_deposit', 50000);
@@ -483,6 +635,12 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
     });
     return;
   }
+
+  if (typeof senderAccount !== 'string' || senderAccount.trim().length < 4 || senderAccount.trim().length > 80) {
+    res.status(400).json({ error: 'Please enter the sender account number or wallet ID (4–80 characters).' });
+    return;
+  }
+  const cleanSender = senderAccount.trim();
 
   if (typeof transactionId !== 'string' || transactionId.trim().length < 4 || transactionId.trim().length > 80) {
     res.status(400).json({ error: 'Please enter a valid Transaction ID (4–80 characters).' });
@@ -495,6 +653,7 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
     .get(Number(paymentMethodId)) as
     | {
         id: number;
+        code: string;
         name: string;
         verification_status: string;
         is_active: number;
@@ -508,22 +667,11 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
     return;
   }
 
-  // Enforce Real-Money compliance & channel verification checks
-  if (targetWallet === 'REAL') {
-    const realMoneyEnabled = getSetting('real_money_enabled', 'false') === 'true';
-    if (!realMoneyEnabled) {
-      res.status(403).json({
-        error:
-          'Real-money deposits remain disabled until legal approvals, verified business accounts, and KYC/AML compliance are active.',
-      });
-      return;
-    }
-    if (method.verification_status !== 'VERIFIED' || method.is_active !== 1) {
-      res.status(403).json({
-        error: `${method.name} has not been verified and activated by an administrator for commercial customer deposits.`,
-      });
-      return;
-    }
+  if (method.verification_status !== 'VERIFIED' || method.is_active !== 1) {
+    res.status(403).json({
+      error: `${method.name} is not verified and activated by an administrator for customer deposits yet.`,
+    });
+    return;
   }
 
   let validatedScreenshot: string | null = null;
@@ -531,6 +679,12 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
     validatedScreenshot = sanitizeImageDataUrl(screenshotDataUrl);
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid screenshot.' });
+    return;
+  }
+
+  const requireScreenshot = getSetting('require_deposit_screenshot', 'false') === 'true';
+  if (requireScreenshot && !validatedScreenshot) {
+    res.status(400).json({ error: 'A payment proof screenshot is required by platform configuration.' });
     return;
   }
 
@@ -550,10 +704,10 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
       .prepare(`
         INSERT INTO deposit_requests (
           user_id, wallet_type, payment_method_id, payment_method_name,
-          amount, transaction_id, screenshot_data_url, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')
+          amount, sender_account, transaction_id, screenshot_data_url, status
+        ) VALUES (?, 'REAL', ?, ?, ?, ?, ?, ?, 'PENDING')
       `)
-      .run(userId, targetWallet, method.id, method.name, parsedAmount, cleanTxId, validatedScreenshot);
+      .run(userId, method.id, method.name, parsedAmount, cleanSender, cleanTxId, validatedScreenshot);
     depositId = Number(insertRes.lastInsertRowid);
 
     db.prepare(`
@@ -561,14 +715,14 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
       VALUES ('USER', ?, 'DEPOSIT_SUBMITTED', 'Deposit Request Submitted', ?)
     `).run(
       userId,
-      `Your ${targetWallet} deposit request of ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (TxID: ${cleanTxId}) is PENDING review.`
+      `Deposit Request #${depositId} for ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (TxID: ${cleanTxId}) is waiting for Admin Verification.`
     );
 
     db.prepare(`
       INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
       VALUES ('ADMIN', 0, 'NEW_DEPOSIT_REQUEST', 'New Deposit Request Pending', ?)
     `).run(
-      `${req.user!.username} (#${userId}) submitted a ${targetWallet} deposit of ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (TxID: ${cleanTxId}).`
+      `${req.user!.username} (${req.user!.account_uid}) submitted a ৳${parsedAmount.toLocaleString('en-BD')} deposit via ${method.name} from ${cleanSender} (TxID: ${cleanTxId}).`
     );
   });
 
@@ -585,8 +739,15 @@ publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => 
   res.status(201).json({
     depositId,
     status: 'PENDING',
-    message:
-      'Your deposit request has been submitted successfully. Our admin team will review your payment. Target review time: within 1 hour.',
+    deposit: {
+      id: depositId,
+      amount: parsedAmount,
+      paymentMethodName: method.name,
+      senderAccount: cleanSender,
+      transactionId: cleanTxId,
+      status: 'PENDING',
+    },
+    message: 'Deposit Request Submitted Successfully. Your payment is waiting for Admin Verification.',
   });
 });
 
@@ -594,8 +755,8 @@ publicAndUserRouter.get('/deposits', requireUser, (req: AuthedRequest, res) => {
   const rows = db
     .prepare(`
       SELECT id, wallet_type, payment_method_id, payment_method_name, amount,
-             transaction_id, status, rejection_reason, info_request_note,
-             created_at, reviewed_at
+             sender_account, transaction_id, status, admin_notes, rejection_reason,
+             info_request_note, created_at, reviewed_at
       FROM deposit_requests
       WHERE user_id = ?
       ORDER BY id DESC LIMIT 50
@@ -607,21 +768,23 @@ publicAndUserRouter.get('/deposits', requireUser, (req: AuthedRequest, res) => {
 publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
   const { walletType, paymentMethodId, destinationAccount, amount } = req.body ?? {};
-  const targetWallet: 'DEMO' | 'REAL' = walletType === 'REAL' ? 'REAL' : 'DEMO';
 
-  if (targetWallet === 'REAL') {
-    const realMoneyEnabled = getSetting('real_money_enabled', 'false') === 'true';
-    const realWallet = db.prepare('SELECT * FROM wallets WHERE user_id = ?').get(userId) as
-      | { balance: number; is_unlocked: number; compliance_approved: number }
-      | undefined;
+  if (walletType && walletType !== 'REAL') {
+    res.status(400).json({ error: 'Withdrawals are only supported from your verified Real Wallet.' });
+    return;
+  }
 
-    if (!realMoneyEnabled || !realWallet || !realWallet.is_unlocked || !realWallet.compliance_approved) {
-      res.status(403).json({
-        error:
-          'Real-money withdrawals remain locked until regulatory authorization, KYC/AML compliance, and verified real-wallet activation.',
-      });
-      return;
-    }
+  const realMoneyEnabled = getSetting('real_money_enabled', 'false') === 'true';
+  const realWallet = db.prepare('SELECT * FROM wallets WHERE user_id = ?').get(userId) as
+    | { balance: number; is_unlocked: number; compliance_approved: number }
+    | undefined;
+
+  if (!realMoneyEnabled || !realWallet || !realWallet.is_unlocked || !realWallet.compliance_approved) {
+    res.status(403).json({
+      error:
+        'Real-money withdrawals remain locked until regulatory authorization, KYC verification, and Real Wallet activation are complete.',
+    });
+    return;
   }
 
   const parsedAmount = Number(amount);
@@ -633,8 +796,8 @@ publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) 
     return;
   }
 
-  if (typeof destinationAccount !== 'string' || destinationAccount.trim().length < 5) {
-    res.status(400).json({ error: 'Valid destination account / UID is required.' });
+  if (typeof destinationAccount !== 'string' || destinationAccount.trim().length < 5 || destinationAccount.trim().length > 80) {
+    res.status(400).json({ error: 'Valid receiving account number / wallet address is required.' });
     return;
   }
 
@@ -646,34 +809,63 @@ publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) 
     return;
   }
 
-  const demo = db.prepare('SELECT balance FROM demo_accounts WHERE user_id = ?').get(userId) as
-    | { balance: number }
-    | undefined;
-  const real = db.prepare('SELECT balance FROM wallets WHERE user_id = ?').get(userId) as
-    | { balance: number }
-    | undefined;
+  try {
+    let withdrawalId = 0;
+    const tx = db.transaction(() => {
+      // Atomic balance reservation prevents double-spending on concurrent requests
+      const reserve = db
+        .prepare(`
+          UPDATE wallets
+          SET balance = ROUND(balance - ?, 2),
+              locked_balance = ROUND(locked_balance + ?, 2),
+              updated_at = datetime('now')
+          WHERE user_id = ? AND is_unlocked = 1 AND compliance_approved = 1 AND balance >= ?
+        `)
+        .run(parsedAmount, parsedAmount, userId, parsedAmount);
 
-  const avail = targetWallet === 'DEMO' ? demo?.balance ?? 0 : real?.balance ?? 0;
-  if (avail < parsedAmount) {
-    res.status(400).json({ error: 'Insufficient wallet balance for withdrawal request.' });
-    return;
+      if (reserve.changes !== 1) {
+        throw new Error('INSUFFICIENT_BALANCE');
+      }
+
+      const ins = db
+        .prepare(`
+          INSERT INTO withdrawal_requests (
+            user_id, wallet_type, payment_method_id, payment_method_name,
+            destination_account, amount, is_reserved, status
+          ) VALUES (?, 'REAL', ?, ?, ?, ?, 1, 'PENDING')
+        `)
+        .run(userId, method.id, method.name, destinationAccount.trim(), parsedAmount);
+      withdrawalId = Number(ins.lastInsertRowid);
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'WITHDRAWAL_SUBMITTED', 'Withdrawal Request Queued', ?)
+      `).run(
+        userId,
+        `Withdrawal #${withdrawalId} for ৳${parsedAmount.toLocaleString('en-BD')} to ${method.name} (${destinationAccount.trim()}) is PENDING. Funds have been safely reserved.`
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('ADMIN', 0, 'NEW_WITHDRAWAL', 'New Withdrawal Request', ?)
+      `).run(
+        `${req.user!.username} (${req.user!.account_uid}) requested a REAL withdrawal of ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (${destinationAccount.trim()}).`
+      );
+    });
+    tx();
+
+    res.status(201).json({
+      ok: true,
+      withdrawalId,
+      message: 'Withdrawal request submitted. Amount reserved safely pending Admin Review.',
+    });
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'INSUFFICIENT_BALANCE') {
+      res.status(400).json({ error: 'Insufficient available Real Wallet balance for this withdrawal.' });
+      return;
+    }
+    throw err;
   }
-
-  db.prepare(`
-    INSERT INTO withdrawal_requests (
-      user_id, wallet_type, payment_method_id, payment_method_name, destination_account, amount, status
-    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING')
-  `).run(userId, targetWallet, method.id, method.name, destinationAccount.trim(), parsedAmount);
-
-  db.prepare(`
-    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
-    VALUES ('ADMIN', 0, 'NEW_WITHDRAWAL', 'New Withdrawal Request', ?)
-  `).run(`${req.user!.username} requested a ${targetWallet} withdrawal of ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name}.`);
-
-  res.status(201).json({
-    ok: true,
-    message: 'Withdrawal request submitted and queued for compliance verification.',
-  });
 });
 
 publicAndUserRouter.get('/withdrawals', requireUser, (req: AuthedRequest, res) => {

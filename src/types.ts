@@ -1,3 +1,6 @@
+import type { CandleTimeframe } from './timeframes';
+export type { CandleTimeframe };
+
 export interface PlatformLimits {
   minDeposit: number;
   maxDeposit: number;
@@ -9,6 +12,7 @@ export interface PlatformLimits {
 export interface PlatformCompliance {
   realMoneyEnabled: boolean;
   realTradingEnabled: boolean;
+  requireDepositScreenshot: boolean;
   platformNotice: string;
 }
 
@@ -50,6 +54,16 @@ export interface Candle {
   volume: number;
 }
 
+export interface CandlesResponse {
+  asset: Asset;
+  currentPrice: number;
+  timeframe: CandleTimeframe;
+  intervalSeconds: number;
+  serverTime: number;
+  hasSufficientHistory: boolean;
+  candles: Candle[];
+}
+
 export interface PublicConfig {
   limits: PlatformLimits;
   compliance: PlatformCompliance;
@@ -66,6 +80,7 @@ export interface UserProfile {
   country: string;
   nid_number: string;
   address: string;
+  avatar_data_url?: string;
   updated_at: string;
 }
 
@@ -106,10 +121,13 @@ export interface BalanceAdjustment {
 export interface UserSessionData {
   user: {
     id: number;
+    account_uid: string;
     username: string;
     email: string;
     status: string;
     kyc_status: string;
+    is_demo_sandbox?: number;
+    created_at?: string;
   };
   profile: UserProfile;
   demoAccount: DemoAccount;
@@ -156,12 +174,14 @@ export interface TradingHistoryEntry {
 export interface DepositRequest {
   id: number;
   user_id: number;
+  account_uid?: string;
   username?: string;
   email?: string;
   wallet_type: 'DEMO' | 'REAL';
   payment_method_id: number;
   payment_method_name: string;
   amount: number;
+  sender_account?: string;
   transaction_id: string;
   screenshot_data_url?: string | null;
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'INFO_REQUESTED';
@@ -171,6 +191,30 @@ export interface DepositRequest {
   reviewed_by_username?: string | null;
   created_at: string;
   reviewed_at?: string | null;
+}
+
+export interface SupportTicket {
+  id: number;
+  user_id: number;
+  username?: string;
+  email?: string;
+  account_uid?: string;
+  category: string;
+  subject: string;
+  message: string;
+  status: 'OPEN' | 'REPLIED' | 'CLOSED';
+  admin_reply: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RewardsStats {
+  accountUid: string;
+  kycStatus: string;
+  totalTrades: number;
+  wonTrades: number;
+  totalVolume: number;
+  approvedDeposits: number;
 }
 
 export interface WithdrawalRequest {

@@ -94,7 +94,7 @@ export const WalletPage: React.FC<WalletPageProps> = ({
     setWStatus(null);
     try {
       const res = await api.user.submitWithdrawal({
-        walletType: 'DEMO',
+        walletType: 'REAL',
         paymentMethodId: wMethodId,
         destinationAccount: wAccount,
         amount: Number(wAmount),

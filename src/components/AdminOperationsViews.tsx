@@ -4,6 +4,7 @@ import type {
   AdminUserRecord,
   AppNotification,
   Asset,
+  SupportTicket,
   TradePosition,
   WithdrawalRequest,
 } from '../types';
@@ -19,16 +20,41 @@ export const AdminUsersView: React.FC<{
   onRefresh: () => void;
 }> = ({ users, mode, onSearch, onRefresh }) => {
   const [query, setQuery] = useState('');
+  const [kycFilter, setKycFilter] = useState<string>('ALL');
+  const [inspectingUser, setInspectingUser] = useState<Record<string, unknown> | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   const handleToggleStatus = async (id: number, current: string) => {
-    await api.admin.updateUserStatus(id, current === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE');
-    onRefresh();
+    setActionMsg(null);
+    setActionErr(null);
+    try {
+      const next = current === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+      await api.admin.updateUserStatus(id, next);
+      setActionMsg(`User #${id} status updated to ${next}.`);
+      onRefresh();
+    } catch (e: unknown) {
+      setActionErr(e instanceof Error ? e.message : 'Unable to update user status.');
+    }
   };
 
   const handleKyc = async (id: number, kycStatus: string, unlockRealWallet: boolean) => {
-    await api.admin.updateUserKyc(id, kycStatus, unlockRealWallet);
-    onRefresh();
+    setActionMsg(null);
+    setActionErr(null);
+    try {
+      await api.admin.updateUserKyc(id, kycStatus, unlockRealWallet);
+      setActionMsg(`User #${id} KYC updated to ${kycStatus}.`);
+      setInspectingUser(null);
+      onRefresh();
+    } catch (e: unknown) {
+      setActionErr(e instanceof Error ? e.message : 'Unable to update KYC status.');
+    }
   };
+
+  const filteredUsers =
+    mode === 'KYC' && kycFilter !== 'ALL'
+      ? users.filter((u) => String(u.kyc_status) === kycFilter)
+      : users;
 
   return (
     <div className="space-y-4">
@@ -39,99 +65,218 @@ export const AdminUsersView: React.FC<{
           </h2>
           <p className="text-xs text-slate-400">
             {mode === 'KYC'
-              ? 'Verify user identity profiles before unlocking Real Wallet eligibility.'
+              ? 'Inspect submitted identity details and NID records before verifying KYC and unlocking Real Wallet eligibility.'
               : 'Manage trader accounts, inspect wallets, and control account status.'}
           </p>
         </div>
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            onSearch(e.target.value);
-          }}
-          placeholder="Search user..."
-          className="bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none w-56"
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {mode === 'KYC' && (
+            <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
+              {['ALL', 'PENDING_KYC', 'VERIFIED', 'UNVERIFIED', 'REJECTED'].map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setKycFilter(st)}
+                  className={`px-2 py-1 text-[11px] rounded transition-colors whitespace-nowrap ${
+                    kycFilter === st
+                      ? 'bg-slate-800 text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          )}
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              onSearch(e.target.value);
+            }}
+            placeholder="Search user ID, username, email..."
+            className="bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none w-56"
+          />
+        </div>
       </div>
+
+      {actionErr && (
+        <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
+          {actionErr}
+        </div>
+      )}
+      {actionMsg && (
+        <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-800/60 text-xs text-emerald-200">
+          {actionMsg}
+        </div>
+      )}
 
       <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="text-slate-400 border-b border-slate-800/80">
-              <tr>
-                <th className="py-2.5 px-3 font-medium">User</th>
-                <th className="py-2.5 px-3 font-medium">Profile / NID</th>
-                <th className="py-2.5 px-3 font-medium text-right">Demo Wallet</th>
-                <th className="py-2.5 px-3 font-medium text-right">Real Wallet</th>
-                <th className="py-2.5 px-3 font-medium">KYC Status</th>
-                <th className="py-2.5 px-3 font-medium">Account</th>
-                <th className="py-2.5 px-3 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60">
-              {users.map((u) => (
-                <tr key={String(u.id)} className="hover:bg-slate-800/30">
-                  <td className="py-2.5 px-3">
-                    <div className="font-medium text-slate-100">
-                      #{String(u.id)} · {String(u.username)}
-                    </div>
-                    <div className="text-[11px] text-slate-500">{String(u.email)}</div>
-                  </td>
-                  <td className="py-2.5 px-3 text-slate-300">
-                    <div>{String(u.full_name || '—')}</div>
-                    <div className="text-[11px] font-mono text-slate-500">
-                      {String(u.phone || '—')} · NID: {String(u.nid_number || '—')}
-                    </div>
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">
-                    {formatBDT(Number(u.demo_balance || 0), true)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
-                    {formatBDT(Number(u.real_balance || 0), true)}
-                  </td>
-                  <td className="py-2.5 px-3 text-slate-200">{String(u.kyc_status)}</td>
-                  <td
-                    className={`py-2.5 px-3 font-medium ${
-                      u.status === 'ACTIVE' ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {String(u.status)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right space-x-2 whitespace-nowrap">
-                    {mode === 'KYC' ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleKyc(Number(u.id), 'VERIFIED', true)}
-                          className="px-2.5 py-1 rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300"
-                        >
-                          Verify KYC
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleKyc(Number(u.id), 'REJECTED', false)}
-                          className="px-2.5 py-1 rounded bg-rose-600/20 border border-rose-500/40 text-rose-300"
-                        >
-                          Reject
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleStatus(Number(u.id), String(u.status))}
-                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                      >
-                        {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
-                      </button>
-                    )}
-                  </td>
+          {filteredUsers.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No users match the current filter.
+            </div>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-400 border-b border-slate-800/80">
+                <tr>
+                  <th className="py-2.5 px-3 font-medium">User</th>
+                  <th className="py-2.5 px-3 font-medium">Profile / NID</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Demo Wallet</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Real Wallet</th>
+                  <th className="py-2.5 px-3 font-medium">KYC Status</th>
+                  <th className="py-2.5 px-3 font-medium">Account</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Actions</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {filteredUsers.map((u) => (
+                  <tr key={String(u.id)} className="hover:bg-slate-800/30">
+                    <td className="py-2.5 px-3">
+                      <div className="font-medium text-slate-100">
+                        {String(u.account_uid || `#${u.id}`)} · {String(u.username)}
+                      </div>
+                      <div className="text-[11px] text-slate-500">{String(u.email)}</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-300">
+                      <div>{String(u.full_name || '—')}</div>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        {String(u.phone || '—')} · NID: {String(u.nid_number || '—')}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">
+                      {formatBDT(Number(u.demo_balance || 0), true)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
+                      {formatBDT(Number(u.real_balance || 0), true)}
+                      {Number(u.real_locked_balance || 0) > 0 && (
+                        <div className="text-[11px] text-amber-400">
+                          Reserved: {formatBDT(Number(u.real_locked_balance), true)}
+                        </div>
+                      )}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 font-medium ${
+                        u.kyc_status === 'VERIFIED'
+                          ? 'text-emerald-400'
+                          : u.kyc_status === 'REJECTED'
+                          ? 'text-rose-400'
+                          : u.kyc_status === 'PENDING_KYC'
+                          ? 'text-amber-400'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {String(u.kyc_status)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 font-medium ${
+                        u.status === 'ACTIVE' ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {String(u.status)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right space-x-2 whitespace-nowrap">
+                      {mode === 'KYC' ? (
+                        <button
+                          type="button"
+                          onClick={() => setInspectingUser(u)}
+                          className="px-2.5 py-1 rounded bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30"
+                        >
+                          Review KYC
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setInspectingUser(u)}
+                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                          >
+                            Inspect
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStatus(Number(u.id), String(u.status))}
+                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                          >
+                            {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
+
+      {inspectingUser && (
+        <div className="bg-[#111827] border border-blue-500/40 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div>
+              <h3 className="text-sm font-display font-semibold text-slate-100">
+                KYC & Account Inspection — #{String(inspectingUser.id)} ({String(inspectingUser.username)})
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">{String(inspectingUser.email)}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setInspectingUser(null)}
+              className="text-xs text-slate-400 hover:text-slate-200"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="p-3 rounded bg-[#0A0E17] border border-slate-800">
+              <div className="text-slate-500">Full Name</div>
+              <div className="text-slate-100 mt-0.5">{String(inspectingUser.full_name || '—')}</div>
+            </div>
+            <div className="p-3 rounded bg-[#0A0E17] border border-slate-800">
+              <div className="text-slate-500">Phone</div>
+              <div className="font-mono text-slate-100 mt-0.5">{String(inspectingUser.phone || '—')}</div>
+            </div>
+            <div className="p-3 rounded bg-[#0A0E17] border border-slate-800">
+              <div className="text-slate-500">National ID (NID)</div>
+              <div className="font-mono text-slate-100 mt-0.5">{String(inspectingUser.nid_number || '—')}</div>
+            </div>
+            <div className="p-3 rounded bg-[#0A0E17] border border-slate-800">
+              <div className="text-slate-500">Country / Address</div>
+              <div className="text-slate-100 mt-0.5 truncate">
+                {String(inspectingUser.country || 'Bangladesh')} · {String(inspectingUser.address || '—')}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => handleKyc(Number(inspectingUser.id), 'VERIFIED', true)}
+              className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+            >
+              Verify KYC & Unlock Real Wallet
+            </button>
+            <button
+              type="button"
+              onClick={() => handleKyc(Number(inspectingUser.id), 'VERIFIED', false)}
+              className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium"
+            >
+              Verify KYC Only (Keep Real Wallet Locked)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleKyc(Number(inspectingUser.id), 'REJECTED', false)}
+              className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+            >
+              Reject KYC
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -144,12 +289,21 @@ export const AdminWithdrawalsView: React.FC<{
   withdrawals: WithdrawalRequest[];
   onRefresh: () => void;
 }> = ({ withdrawals, onRefresh }) => {
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [selected, setSelected] = useState<WithdrawalRequest | null>(null);
+  const [adminNotes, setAdminNotes] = useState('');
+  const [rejectionReason, setRejectionReason] = useState('');
+  const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const handleApprove = async (id: number) => {
     setErr(null);
+    setMsg(null);
     try {
-      await api.admin.approveWithdrawal(id);
+      await api.admin.approveWithdrawal(id, adminNotes);
+      setMsg(`Withdrawal #${id} approved and wallet debited.`);
+      setSelected(null);
+      setAdminNotes('');
       onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Approval failed.');
@@ -158,27 +312,59 @@ export const AdminWithdrawalsView: React.FC<{
 
   const handleReject = async (id: number) => {
     setErr(null);
+    setMsg(null);
+    if (rejectionReason.trim().length < 3) {
+      setErr('Enter a rejection reason (minimum 3 characters).');
+      return;
+    }
     try {
-      await api.admin.rejectWithdrawal(id, 'Rejected by administrator during compliance review');
+      await api.admin.rejectWithdrawal(id, rejectionReason.trim());
+      setMsg(`Withdrawal #${id} rejected and user notified.`);
+      setSelected(null);
+      setRejectionReason('');
       onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Rejection failed.');
     }
   };
 
+  const filtered =
+    statusFilter === 'ALL'
+      ? withdrawals
+      : withdrawals.filter((w) => w.status === statusFilter);
+
   return (
     <div className="space-y-4">
-      <div>
-        <h2 className="text-lg font-display font-bold text-slate-100">Withdrawal Requests</h2>
-        <p className="text-xs text-slate-400">
-          Review pending withdrawal requests across Demo Simulation and authorized Real Wallets.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-display font-bold text-slate-100">Withdrawal Requests</h2>
+          <p className="text-xs text-slate-400">
+            Review pending withdrawal requests across Demo Simulation and authorized Real Wallets.
+          </p>
+        </div>
+        <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
+          {(['ALL', 'PENDING', 'APPROVED', 'REJECTED'] as const).map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setStatusFilter(st)}
+              className={`px-2.5 py-1 text-xs rounded transition-colors ${
+                statusFilter === st ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {st}
+            </button>
+          ))}
+        </div>
       </div>
+
       {err && <div className="p-3 rounded bg-rose-950/50 border border-rose-800 text-xs text-rose-200">{err}</div>}
+      {msg && <div className="p-3 rounded bg-emerald-950/40 border border-emerald-800 text-xs text-emerald-200">{msg}</div>}
+
       <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
         <div className="overflow-x-auto">
-          {withdrawals.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">No withdrawal requests submitted.</div>
+          {filtered.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">No withdrawal requests match the selected filter.</div>
           ) : (
             <table className="w-full text-left text-xs">
               <thead className="text-slate-400 border-b border-slate-800/80">
@@ -187,13 +373,14 @@ export const AdminWithdrawalsView: React.FC<{
                   <th className="py-2.5 px-3 font-medium">Wallet / Method</th>
                   <th className="py-2.5 px-3 font-medium">Destination</th>
                   <th className="py-2.5 px-3 font-medium text-right">Amount</th>
+                  <th className="py-2.5 px-3 font-medium">Requested</th>
                   <th className="py-2.5 px-3 font-medium">Status</th>
                   <th className="py-2.5 px-3 font-medium text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {withdrawals.map((w) => (
-                  <tr key={w.id}>
+                {filtered.map((w) => (
+                  <tr key={w.id} className="hover:bg-slate-800/30">
                     <td className="py-2.5 px-3 text-slate-200">{w.username}</td>
                     <td className="py-2.5 px-3 text-slate-300">
                       {w.wallet_type} · {w.payment_method_name}
@@ -202,25 +389,32 @@ export const AdminWithdrawalsView: React.FC<{
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-100">
                       {formatBDT(w.amount, true)}
                     </td>
-                    <td className="py-2.5 px-3 text-amber-400">{w.status}</td>
-                    <td className="py-2.5 px-3 text-right space-x-2">
+                    <td className="py-2.5 px-3 font-mono text-slate-400">{w.created_at}</td>
+                    <td
+                      className={`py-2.5 px-3 font-medium ${
+                        w.status === 'APPROVED'
+                          ? 'text-emerald-400'
+                          : w.status === 'REJECTED'
+                          ? 'text-rose-400'
+                          : 'text-amber-400'
+                      }`}
+                    >
+                      {w.status}
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
                       {w.status === 'PENDING' ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleApprove(w.id)}
-                            className="px-2.5 py-1 rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300"
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleReject(w.id)}
-                            className="px-2.5 py-1 rounded bg-rose-600/20 border border-rose-500/40 text-rose-300"
-                          >
-                            Reject
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelected(w);
+                            setAdminNotes('');
+                            setRejectionReason('');
+                            setErr(null);
+                          }}
+                          className="px-2.5 py-1 rounded bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30"
+                        >
+                          Review
+                        </button>
                       ) : (
                         <span className="text-slate-500">{w.reviewed_by_username || 'Processed'}</span>
                       )}
@@ -232,6 +426,66 @@ export const AdminWithdrawalsView: React.FC<{
           )}
         </div>
       </div>
+
+      {selected && (
+        <div className="bg-[#111827] border border-blue-500/40 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div>
+              <h3 className="text-sm font-display font-semibold text-slate-100">
+                Review Withdrawal #{selected.id} — {selected.username} ({formatBDT(selected.amount, true)})
+              </h3>
+              <p className="text-xs font-mono text-slate-400 mt-0.5">
+                {selected.wallet_type} · {selected.payment_method_name} → {selected.destination_account}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelected(null)}
+              className="text-xs text-slate-400 hover:text-slate-200"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-3">
+              <label className="block text-xs text-slate-300">Admin Notes (optional)</label>
+              <input
+                type="text"
+                value={adminNotes}
+                onChange={(e) => setAdminNotes(e.target.value)}
+                placeholder="Payout batch / settlement reference"
+                className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => handleApprove(selected.id)}
+                className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+              >
+                Approve & Debit {selected.wallet_type} Wallet
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <label className="block text-xs text-slate-300">Rejection Reason (required to reject)</label>
+              <input
+                type="text"
+                value={rejectionReason}
+                onChange={(e) => setRejectionReason(e.target.value)}
+                placeholder="e.g. Unverified destination account"
+                className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => handleReject(selected.id)}
+                className="w-full py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+              >
+                Reject Withdrawal Request
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -306,12 +560,15 @@ export const AdminTradesView: React.FC<{ trades: TradePosition[] }> = ({ trades 
 
 export const AdminNotificationsView: React.FC<{
   notifications: AppNotification[];
+  supportTickets?: SupportTicket[];
   onRefresh: () => void;
-}> = ({ notifications, onRefresh }) => {
+}> = ({ notifications, supportTickets = [], onRefresh }) => {
   const [title, setTitle] = useState('');
   const [message, setMessage] = useState('');
   const [targetUserId, setTargetUserId] = useState('');
   const [sentMsg, setSentMsg] = useState<string | null>(null);
+  const [replyTextById, setReplyTextById] = useState<Record<number, string>>({});
+  const [ticketFeedback, setTicketFeedback] = useState<string | null>(null);
 
   const handleBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -328,13 +585,23 @@ export const AdminNotificationsView: React.FC<{
     onRefresh();
   };
 
+  const handleReplyTicket = async (ticketId: number, status: 'REPLIED' | 'CLOSED') => {
+    const reply = (replyTextById[ticketId] || '').trim();
+    if (!reply) return;
+    setTicketFeedback(null);
+    await api.admin.replySupportTicket(ticketId, { reply, status });
+    setTicketFeedback(`Ticket #${ticketId} updated and user notified.`);
+    setReplyTextById((prev) => ({ ...prev, [ticketId]: '' }));
+    onRefresh();
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-lg font-display font-bold text-slate-100">Admin Notifications</h2>
+          <h2 className="text-lg font-display font-bold text-slate-100">Admin Notifications & Support</h2>
           <p className="text-xs text-slate-400">
-            Inbound deposit/KYC alerts and outbound system announcements.
+            Inbound deposit/KYC alerts, user support tickets, and outbound announcements.
           </p>
         </div>
         <button
@@ -389,6 +656,76 @@ export const AdminNotificationsView: React.FC<{
           Send Notification
         </button>
       </form>
+
+      {/* Support Tickets Queue */}
+      <div className="bg-[#111827] border border-slate-800/80 rounded-lg p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-display font-semibold text-slate-100">
+            User Support Tickets ({supportTickets.length})
+          </h3>
+          {ticketFeedback && <span className="text-xs text-emerald-400">{ticketFeedback}</span>}
+        </div>
+        {supportTickets.length === 0 ? (
+          <div className="text-xs text-slate-500">No support tickets submitted yet.</div>
+        ) : (
+          <div className="divide-y divide-slate-800/70">
+            {supportTickets.map((t) => (
+              <div key={t.id} className="py-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-100">
+                    #{t.id} · {t.subject}{' '}
+                    <span className="font-normal text-slate-400">
+                      ({t.username} · {t.account_uid || `#${t.user_id}`})
+                    </span>
+                  </div>
+                  <span
+                    className={`font-medium ${
+                      t.status === 'OPEN'
+                        ? 'text-amber-400'
+                        : t.status === 'REPLIED'
+                        ? 'text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {t.category} · {t.status}
+                  </span>
+                </div>
+                <p className="text-slate-300">{t.message}</p>
+                {t.admin_reply && (
+                  <p className="text-emerald-300 font-mono text-[11px]">
+                    Admin Reply: {t.admin_reply}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    placeholder="Write support reply..."
+                    value={replyTextById[t.id] || ''}
+                    onChange={(e) =>
+                      setReplyTextById((prev) => ({ ...prev, [t.id]: e.target.value }))
+                    }
+                    className="flex-1 min-w-[200px] bg-[#0A0E17] border border-slate-700 rounded px-3 py-1.5 text-xs text-slate-100 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleReplyTicket(t.id, 'REPLIED')}
+                    className="px-3 py-1.5 rounded bg-blue-600/20 border border-blue-500/50 text-blue-300 hover:bg-blue-600/30"
+                  >
+                    Reply
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleReplyTicket(t.id, 'CLOSED')}
+                    className="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  >
+                    Reply & Close
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="bg-[#111827] border border-slate-800/80 rounded-lg divide-y divide-slate-800/70">
         {notifications.length === 0 ? (
@@ -840,6 +1177,19 @@ export const AdminSettingsView: React.FC<{
             <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
+                checked={form.require_deposit_screenshot === 'true'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    require_deposit_screenshot: e.target.checked ? 'true' : 'false',
+                  })
+                }
+              />
+              <span>Require Deposit Payment Screenshot</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
                 checked={form.real_money_enabled === 'true'}
                 onChange={(e) =>
                   setForm({ ...form, real_money_enabled: e.target.checked ? 'true' : 'false' })
@@ -869,6 +1219,7 @@ export const AdminSettingsView: React.FC<{
             handleSave([
               'demo_starting_balance',
               'platform_notice',
+              'require_deposit_screenshot',
               'legal_approval_verified',
               'business_accounts_verified',
               'gateway_integrated',
@@ -922,43 +1273,151 @@ export const AdminSettingsView: React.FC<{
   );
 };
 
-export const AdminAuditLogsView: React.FC<{ logs: Array<Record<string, unknown>> }> = ({ logs }) => (
-  <div className="space-y-4">
-    <div>
-      <h2 className="text-lg font-display font-bold text-slate-100">Admin Audit Logs</h2>
-      <p className="text-xs text-slate-400">
-        Immutable record of administrator sign-ins, deposit approvals, balance edits, and setting changes.
-      </p>
-    </div>
-    <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="text-slate-400 border-b border-slate-800/80">
-            <tr>
-              <th className="py-2.5 px-3 font-medium">Timestamp</th>
-              <th className="py-2.5 px-3 font-medium">Admin</th>
-              <th className="py-2.5 px-3 font-medium">Action</th>
-              <th className="py-2.5 px-3 font-medium">Target</th>
-              <th className="py-2.5 px-3 font-medium">Details</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/60">
-            {logs.map((l) => (
-              <tr key={String(l.id)}>
-                <td className="py-2 px-3 font-mono text-slate-400">{String(l.created_at)}</td>
-                <td className="py-2 px-3 text-slate-200">{String(l.admin_username)}</td>
-                <td className="py-2 px-3 font-mono text-blue-300">{String(l.action)}</td>
-                <td className="py-2 px-3 font-mono text-slate-400">
-                  {String(l.target_type)} #{String(l.target_id)}
-                </td>
-                <td className="py-2 px-3 font-mono text-[11px] text-slate-400 max-w-md truncate">
-                  {String(l.details_json)}
-                </td>
+const AUDIT_CATEGORIES = [
+  { key: 'ALL', label: 'All Events' },
+  { key: 'AUTH', label: 'Auth & Security' },
+  { key: 'DEPOSIT', label: 'Deposits' },
+  { key: 'WITHDRAWAL', label: 'Withdrawals' },
+  { key: 'KYC', label: 'KYC & Users' },
+  { key: 'BALANCE', label: 'Balances' },
+  { key: 'PAYMENT', label: 'Payments & QR' },
+  { key: 'SETTINGS', label: 'Settings & Assets' },
+] as const;
+
+export const AdminAuditLogsView: React.FC<{ logs: Array<Record<string, unknown>> }> = ({ logs }) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [category, setCategory] = useState<(typeof AUDIT_CATEGORIES)[number]['key']>('ALL');
+
+  const filteredLogs = logs.filter((entry) => {
+    const action = String(entry.action || '').toUpperCase();
+    const adminName = String(entry.admin_username || '').toLowerCase();
+    const targetType = String(entry.target_type || '').toLowerCase();
+    const targetId = String(entry.target_id || '').toLowerCase();
+    const details = String(entry.details_json || '').toLowerCase();
+
+    if (category === 'AUTH') {
+      if (
+        !action.includes('LOGIN') &&
+        !action.includes('ADMIN_') &&
+        !action.includes('2FA') &&
+        !action.includes('PASSWORD')
+      ) {
+        return false;
+      }
+    } else if (category === 'DEPOSIT' && !action.includes('DEPOSIT')) {
+      return false;
+    } else if (category === 'WITHDRAWAL' && !action.includes('WITHDRAWAL')) {
+      return false;
+    } else if (
+      category === 'KYC' &&
+      !action.includes('KYC') &&
+      !action.includes('USER_STATUS')
+    ) {
+      return false;
+    } else if (category === 'BALANCE' && !action.includes('BALANCE')) {
+      return false;
+    } else if (
+      category === 'PAYMENT' &&
+      !action.includes('PAYMENT') &&
+      !action.includes('QR')
+    ) {
+      return false;
+    } else if (
+      category === 'SETTINGS' &&
+      !action.includes('SETTINGS') &&
+      !action.includes('ASSET')
+    ) {
+      return false;
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      action.toLowerCase().includes(q) ||
+      adminName.includes(q) ||
+      targetType.includes(q) ||
+      targetId.includes(q) ||
+      details.includes(q)
+    );
+  });
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-display font-bold text-slate-100">Admin Audit Logs</h2>
+          <p className="text-xs text-slate-400">
+            Immutable record of administrator sign-ins, KYC reviews, deposit &amp; withdrawal approvals, balance edits, and setting changes.
+          </p>
+        </div>
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search admin, action, target ID, or details..."
+          className="w-full sm:w-72 bg-[#111827] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-blue-500"
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {AUDIT_CATEGORIES.map((cat) => (
+          <button
+            key={cat.key}
+            type="button"
+            onClick={() => setCategory(cat.key)}
+            className={`px-2.5 py-1 rounded text-xs font-medium border transition-colors ${
+              category === cat.key
+                ? 'bg-blue-600/20 border-blue-500/60 text-blue-300'
+                : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {cat.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="text-slate-400 border-b border-slate-800/80">
+              <tr>
+                <th className="py-2.5 px-3 font-medium">Timestamp</th>
+                <th className="py-2.5 px-3 font-medium">Admin</th>
+                <th className="py-2.5 px-3 font-medium">Action</th>
+                <th className="py-2.5 px-3 font-medium">Target</th>
+                <th className="py-2.5 px-3 font-medium">Details</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {filteredLogs.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-6 px-3 text-center text-slate-500">
+                    No audit records match the active filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredLogs.map((l) => (
+                  <tr key={String(l.id)}>
+                    <td className="py-2 px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                      {String(l.created_at)}
+                    </td>
+                    <td className="py-2 px-3 text-slate-200">{String(l.admin_username)}</td>
+                    <td className="py-2 px-3 font-mono text-blue-300 whitespace-nowrap">
+                      {String(l.action)}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-slate-400 whitespace-nowrap">
+                      {String(l.target_type)} #{String(l.target_id)}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-[11px] text-slate-400 max-w-md truncate">
+                      {String(l.details_json)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};

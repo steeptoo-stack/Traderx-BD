@@ -147,13 +147,15 @@ export const AdminDepositsView: React.FC<AdminDepositsViewProps> = ({
                     <td className="py-2.5 px-3">
                       <div className="font-medium text-slate-100">{d.username}</div>
                       <div className="text-[11px] font-mono text-slate-500">
-                        User #{d.user_id} · Req #{d.id}
+                        {d.account_uid || `#${d.user_id}`} · Req #{d.id}
                       </div>
                     </td>
                     <td className="py-2.5 px-3 text-slate-300">{d.email}</td>
                     <td className="py-2.5 px-3">
                       <div className="text-slate-200">{d.payment_method_name}</div>
-                      <div className="text-[11px] text-slate-500">{d.wallet_type} Wallet</div>
+                      <div className="text-[11px] text-slate-500">
+                        {d.wallet_type} · From: <span className="font-mono text-slate-400">{d.sender_account || '—'}</span>
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-100">
                       {formatBDT(d.amount, true)}
@@ -221,7 +223,7 @@ export const AdminDepositsView: React.FC<AdminDepositsViewProps> = ({
                 {formatBDT(selectedDeposit.amount, true)})
               </h3>
               <p className="text-xs text-slate-400 font-mono mt-0.5">
-                {selectedDeposit.payment_method_name} · TxID: {selectedDeposit.transaction_id} · Target:{' '}
+                {selectedDeposit.payment_method_name} · Sender: {selectedDeposit.sender_account || '—'} · TxID: {selectedDeposit.transaction_id} · Target:{' '}
                 {selectedDeposit.wallet_type} Wallet
               </p>
             </div>

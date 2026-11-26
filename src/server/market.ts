@@ -37,7 +37,7 @@ interface OpenTradeRow {
   expires_at: number;
 }
 
-const CANDLE_SECONDS = 10;
+const CANDLE_SECONDS = 5;
 
 export class MarketEngine {
   private wss: WebSocketServer | null = null;
@@ -171,11 +171,11 @@ export class MarketEngine {
           ).run(a.id, bucketTs, open, high, low, nextPrice, vol);
           candleOut = { timestamp: bucketTs, open, high, low, close: nextPrice, volume: vol };
 
-          // Keep last 400 candles per asset
+          // Keep up to 4000 5-second candles per asset (~5.5 hours of high-res OHLC history)
           db.prepare(`
             DELETE FROM market_data
             WHERE asset_id = ? AND id NOT IN (
-              SELECT id FROM market_data WHERE asset_id = ? ORDER BY timestamp DESC LIMIT 400
+              SELECT id FROM market_data WHERE asset_id = ? ORDER BY timestamp DESC LIMIT 4000
             )
           `).run(a.id, a.id);
         }

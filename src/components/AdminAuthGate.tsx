@@ -11,6 +11,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [initialized, setInitialized] = useState(true);
   const [envPasswordConfigured, setEnvPasswordConfigured] = useState(false);
+  const [authMode, setAuthMode] = useState<'LOGIN' | 'SETUP'>('LOGIN');
 
   // Setup state
   const [setupUsername, setSetupUsername] = useState('superadmin');
@@ -21,7 +22,7 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
   const [setupTotpCode, setSetupTotpCode] = useState('');
 
   // Login state
-  const [identifier, setIdentifier] = useState('');
+  const [identifier, setIdentifier] = useState('superadmin');
   const [password, setPassword] = useState('');
   const [loginTotp, setLoginTotp] = useState('');
   const [needs2FA, setNeeds2FA] = useState(false);
@@ -35,6 +36,11 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
         const status = await api.admin.authStatus();
         setInitialized(status.initialized);
         setEnvPasswordConfigured(status.envPasswordConfigured);
+        if (!status.initialized && !status.envPasswordConfigured) {
+          setAuthMode('SETUP');
+        } else {
+          setAuthMode('LOGIN');
+        }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Unable to reach admin service.');
       } finally {
@@ -104,21 +110,56 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
     );
   }
 
-  if (!initialized) {
-    return (
-      <div className="max-w-lg mx-auto bg-[#111827] border border-slate-800/80 rounded-lg p-6 space-y-5">
-        <div className="flex items-start gap-3 border-b border-slate-800/80 pb-4">
+  return (
+    <div className="max-w-lg mx-auto bg-[#111827] border border-slate-800/80 rounded-lg p-6 space-y-5">
+      <div className="flex items-start gap-3 border-b border-slate-800/80 pb-4">
+        {authMode === 'SETUP' ? (
           <ShieldCheck className="w-6 h-6 text-blue-400 shrink-0 mt-0.5" />
-          <div>
-            <h2 className="text-lg font-display font-bold text-slate-100">
-              First-Run Super Admin Setup
-            </h2>
-            <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              No administrator account exists yet. Claim the initial Super Admin role with a strong server-hashed password and optional 2FA authenticator enrollment. This setup locks permanently once claimed.
-            </p>
-          </div>
+        ) : (
+          <KeyRound className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
+        )}
+        <div className="flex-1">
+          <h2 className="text-lg font-display font-bold text-slate-100">
+            {authMode === 'SETUP' ? 'Super Admin Account Setup' : 'TRADERX BD Admin Login'}
+          </h2>
+          <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+            {authMode === 'SETUP'
+              ? 'Claim the initial Super Admin account with server-side scrypt password protection and optional 2FA authenticator enrollment.'
+              : 'Server-verified authentication with attempt rate limiting, RBAC permissions, 2FA, and audit logging.'}
+          </p>
         </div>
+      </div>
 
+      {!initialized && envPasswordConfigured && (
+        <div className="grid grid-cols-2 gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode('LOGIN');
+              setErrorMsg(null);
+            }}
+            className={`py-1.5 text-xs font-medium rounded transition-colors ${
+              authMode === 'LOGIN' ? 'bg-slate-800 text-slate-100' : 'text-slate-400'
+            }`}
+          >
+            Sign In with Env Secret
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode('SETUP');
+              setErrorMsg(null);
+            }}
+            className={`py-1.5 text-xs font-medium rounded transition-colors ${
+              authMode === 'SETUP' ? 'bg-slate-800 text-slate-100' : 'text-slate-400'
+            }`}
+          >
+            Custom Super Admin Setup
+          </button>
+        </div>
+      )}
+
+      {authMode === 'SETUP' && !initialized ? (
         <form onSubmit={handleBootstrapSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -148,27 +189,22 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
             </div>
           </div>
 
-          {!envPasswordConfigured ? (
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
-                Password (minimum 10 characters)
-              </label>
-              <input
-                type="password"
-                value={setupPassword}
-                onChange={(e) => setSetupPassword(e.target.value)}
-                minLength={10}
-                required
-                className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
-              />
-            </div>
-          ) : (
-            <div className="p-3 rounded-lg bg-blue-950/30 border border-blue-800/50 text-xs text-blue-200">
-              Server environment variable <code className="font-mono">ADMIN_INITIAL_PASSWORD</code> is configured and will be used as the Super Admin credential.
-            </div>
-          )}
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">
+              {envPasswordConfigured
+                ? 'Confirm Server ADMIN_INITIAL_PASSWORD'
+                : 'Super Admin Password (minimum 10 characters)'}
+            </label>
+            <input
+              type="password"
+              value={setupPassword}
+              onChange={(e) => setSetupPassword(e.target.value)}
+              minLength={envPasswordConfigured ? 1 : 10}
+              required
+              className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+          </div>
 
-          {/* Optional 2FA Enrollment during Bootstrap */}
           <div className="p-3.5 rounded-lg bg-[#0A0E17] border border-slate-800 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-200">
@@ -229,77 +265,70 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ onAuthenticated })
             {submitting ? 'Initializing Super Admin...' : 'Initialize Super Admin Account'}
           </button>
         </form>
-      </div>
-    );
-  }
+      ) : (
+        <form onSubmit={handleLoginSubmit} className="space-y-4">
+          {envPasswordConfigured && (
+            <div className="p-3 rounded-lg bg-blue-950/30 border border-blue-800/50 text-xs text-blue-200">
+              Server <code className="font-mono">ADMIN_INITIAL_PASSWORD</code> is active for Super Admin verification.
+            </div>
+          )}
 
-  return (
-    <div className="max-w-md mx-auto bg-[#111827] border border-slate-800/80 rounded-lg p-6 space-y-5">
-      <div className="flex items-start gap-3 border-b border-slate-800/80 pb-4">
-        <KeyRound className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
-        <div>
-          <h2 className="text-lg font-display font-bold text-slate-100">Administrator Sign In</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Protected by scrypt verification, attempt rate limits, 2FA, and audit logging.
-          </p>
-        </div>
-      </div>
-
-      <form onSubmit={handleLoginSubmit} className="space-y-4">
-        <div>
-          <label className="block text-xs font-medium text-slate-300 mb-1">
-            Admin Username or Email
-          </label>
-          <input
-            type="text"
-            value={identifier}
-            onChange={(e) => setIdentifier(e.target.value)}
-            required
-            className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
-          />
-        </div>
-
-        <div>
-          <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
-          />
-        </div>
-
-        {(needs2FA || loginTotp.length > 0) && (
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1">
-              6-Digit 2FA Code
+              Admin Username or Email
             </label>
             <input
               type="text"
-              value={loginTotp}
-              onChange={(e) => setLoginTotp(e.target.value)}
-              placeholder="000000"
-              maxLength={6}
-              className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none focus:border-blue-500"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              placeholder="superadmin or admin@traderxbd.com"
+              required
+              className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </div>
-        )}
 
-        {errorMsg && (
-          <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
-            {errorMsg}
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
           </div>
-        )}
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-display font-semibold text-sm transition-colors"
-        >
-          {submitting ? 'Verifying...' : 'Sign In to Admin Console'}
-        </button>
-      </form>
+          {(needs2FA || loginTotp.length > 0) && (
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                6-Digit 2FA Code
+              </label>
+              <input
+                type="text"
+                value={loginTotp}
+                onChange={(e) => setLoginTotp(e.target.value)}
+                placeholder="000000"
+                maxLength={6}
+                className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-sm font-mono text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
+              {errorMsg}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-display font-semibold text-sm transition-colors"
+          >
+            {submitting ? 'Verifying...' : 'Sign In to Admin Console'}
+          </button>
+        </form>
+      )}
     </div>
   );
 };

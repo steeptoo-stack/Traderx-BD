@@ -1,0 +1,689 @@
+import React, { useEffect, useState } from 'react';
+import { Camera, Check, Copy, Lock, LogOut, ShieldCheck } from 'lucide-react';
+import { api, formatBDT } from '../api';
+import type {
+  DepositRequest,
+  PlatformCompliance,
+  UserSessionData,
+  WithdrawalRequest,
+} from '../types';
+
+interface ProfilePageProps {
+  userSession: UserSessionData | null;
+  compliance: PlatformCompliance;
+  onRequireAuth: () => void;
+  onRefreshUser: () => void;
+  onLogout: () => void;
+  onNavigateDeposit: () => void;
+  onNavigateWithdraw: () => void;
+  onNavigateAdmin: () => void;
+}
+
+export const ProfilePage: React.FC<ProfilePageProps> = ({
+  userSession,
+  compliance,
+  onRequireAuth,
+  onRefreshUser,
+  onLogout,
+  onNavigateDeposit,
+  onNavigateWithdraw,
+  onNavigateAdmin,
+}) => {
+  const [deposits, setDeposits] = useState<DepositRequest[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [txTab, setTxTab] = useState<'DEPOSITS' | 'WITHDRAWALS' | 'ADJUSTMENTS'>('DEPOSITS');
+
+  const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [country, setCountry] = useState('Bangladesh');
+  const [nidNumber, setNidNumber] = useState('');
+  const [address, setAddress] = useState('');
+  const [avatarPreview, setAvatarPreview] = useState<string>('');
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  const [currentPw, setCurrentPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwMsg, setPwMsg] = useState<string | null>(null);
+  const [pwErr, setPwErr] = useState<string | null>(null);
+  const [savingPw, setSavingPw] = useState(false);
+
+  const [copiedUid, setCopiedUid] = useState(false);
+
+  useEffect(() => {
+    if (userSession?.profile) {
+      setFullName(userSession.profile.full_name || '');
+      setPhone(userSession.profile.phone || '');
+      setCountry(userSession.profile.country || 'Bangladesh');
+      setNidNumber(userSession.profile.nid_number || '');
+      setAddress(userSession.profile.address || '');
+      setAvatarPreview(userSession.profile.avatar_data_url || '');
+    }
+  }, [userSession?.user.id, userSession?.profile?.updated_at]);
+
+  useEffect(() => {
+    if (!userSession) return;
+    Promise.all([api.user.getDeposits(), api.user.getWithdrawals()])
+      .then(([dRes, wRes]) => {
+        setDeposits(dRes.deposits);
+        setWithdrawals(wRes.withdrawals);
+      })
+      .catch(() => {
+        // handled cleanly
+      });
+  }, [userSession?.user.id]);
+
+  if (!userSession) {
+    return (
+      <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-6 sm:p-8 text-center space-y-4 max-w-xl mx-auto">
+        <h1 className="text-xl font-display font-bold text-slate-100">Trader Profile & Wallets</h1>
+        <p className="text-sm text-slate-400">
+          Sign in or register an account to view your unique User ID, KYC verification status, and separated Demo &amp; Real wallets.
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            type="button"
+            onClick={onRequireAuth}
+            className="px-5 py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-colors"
+          >
+            Sign In / Create Account
+          </button>
+          <button
+            type="button"
+            onClick={onNavigateAdmin}
+            className="px-5 py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors"
+          >
+            Admin Console
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const handleCopyUid = async () => {
+    try {
+      await navigator.clipboard.writeText(userSession.user.account_uid || String(userSession.user.id));
+      setCopiedUid(true);
+      setTimeout(() => setCopiedUid(false), 1500);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setProfileErr(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setProfileErr('Please select a PNG, JPEG, or WebP profile photo.');
+      return;
+    }
+    if (file.size > 1.5 * 1024 * 1024) {
+      setProfileErr('Profile photo must be smaller than 1.5 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setAvatarPreview(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveProfile = async (submitKyc: boolean) => {
+    setProfileMsg(null);
+    setProfileErr(null);
+    setSavingProfile(true);
+    try {
+      await api.user.updateProfile({
+        fullName,
+        phone,
+        country,
+        nidNumber,
+        address,
+        avatarDataUrl: avatarPreview,
+        submitKyc,
+      });
+      setProfileMsg(
+        submitKyc
+          ? 'Personal details saved and submitted for KYC verification.'
+          : 'Profile information saved.'
+      );
+      onRefreshUser();
+    } catch (err: unknown) {
+      setProfileErr(err instanceof Error ? err.message : 'Unable to save profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwErr(null);
+    setPwMsg(null);
+    if (newPw.length < 8) {
+      setPwErr('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setPwErr('New password and confirmation do not match.');
+      return;
+    }
+    setSavingPw(true);
+    try {
+      const res = await api.user.changePassword(currentPw, newPw);
+      setPwMsg(res.message);
+      setCurrentPw('');
+      setNewPw('');
+      setConfirmPw('');
+    } catch (err: unknown) {
+      setPwErr(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setSavingPw(false);
+    }
+  };
+
+  const rawKyc = userSession.user.kyc_status;
+  const kycLabel =
+    rawKyc === 'VERIFIED'
+      ? 'Verified'
+      : rawKyc === 'PENDING_KYC'
+      ? 'Pending'
+      : rawKyc === 'REJECTED'
+      ? 'Rejected'
+      : rawKyc === 'DEMO_SANDBOX'
+      ? 'Demo Sandbox'
+      : 'Unverified';
+  const kycColor =
+    rawKyc === 'VERIFIED'
+      ? 'text-emerald-400'
+      : rawKyc === 'REJECTED'
+      ? 'text-rose-400'
+      : rawKyc === 'PENDING_KYC'
+      ? 'text-amber-400'
+      : 'text-slate-300';
+
+  const initials = (fullName || userSession.user.username || 'TR')
+    .slice(0, 2)
+    .toUpperCase();
+
+  return (
+    <div className="space-y-5 max-w-5xl mx-auto">
+      {/* Top Identity Summary Card */}
+      <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-4">
+          <label className="relative cursor-pointer group shrink-0">
+            {avatarPreview ? (
+              <img
+                src={avatarPreview}
+                alt={`${userSession.user.username} profile`}
+                className="w-16 h-16 rounded-2xl object-cover border border-slate-700"
+              />
+            ) : (
+              <div className="w-16 h-16 rounded-2xl bg-[#0A0E17] border border-slate-700 flex items-center justify-center font-display font-bold text-lg text-blue-300">
+                {initials}
+              </div>
+            )}
+            <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 group-hover:text-white">
+              <Camera className="w-3.5 h-3.5" />
+            </span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={handleAvatarChange}
+              className="hidden"
+            />
+          </label>
+
+          <div className="min-w-0 space-y-1">
+            <h1 className="text-lg font-display font-bold text-slate-100 truncate">
+              {fullName || userSession.user.username}
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+              <span>{userSession.user.email}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono">{phone || 'No phone set'}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+              <button
+                type="button"
+                onClick={handleCopyUid}
+                className="inline-flex items-center gap-1.5 font-mono text-slate-200 hover:text-blue-300"
+              >
+                <span>ID: {userSession.user.account_uid || `TXBD-${100000 + userSession.user.id}`}</span>
+                {copiedUid ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              </button>
+              <span aria-hidden="true">·</span>
+              <span>KYC: <span className={`font-semibold ${kycColor}`}>{kycLabel}</span></span>
+              {userSession.user.created_at && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Joined {userSession.user.created_at.split(' ')[0]}</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onNavigateAdmin}
+            className="px-3.5 py-2 min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors"
+          >
+            Admin Panel
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-rose-950/50 border border-rose-800/60 hover:bg-rose-950 text-xs font-medium text-rose-200 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Logout</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Strictly Separated Dual Wallets */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* REAL WALLET */}
+        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+          <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
+            <div>
+              <div className="text-xs text-emerald-400 font-medium">Real Wallet</div>
+              <div className="text-2xl font-mono font-bold tabular-nums text-slate-100 mt-1">
+                {formatBDT(userSession.realWallet.balance, true)}
+              </div>
+            </div>
+            <div className="text-right text-xs">
+              <div className="text-slate-400">Status</div>
+              <div className="mt-0.5 flex items-center gap-1 font-medium text-amber-300">
+                {userSession.realWallet.is_unlocked && compliance.realMoneyEnabled ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-emerald-400">Unlocked</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Locked</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Reserved in Pending Withdrawals</span>
+            <span className="font-mono tabular-nums text-slate-200">
+              {formatBDT(userSession.realWallet.locked_balance || 0, true)}
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Real balance increases only after Admin verifies your payment transaction. Demo funds never transfer here.
+          </p>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={onNavigateDeposit}
+              className="py-2.5 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
+            >
+              Deposit to Real
+            </button>
+            <button
+              type="button"
+              onClick={onNavigateWithdraw}
+              className="py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+            >
+              Withdraw
+            </button>
+          </div>
+        </div>
+
+        {/* DEMO WALLET */}
+        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+          <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
+            <div>
+              <div className="text-xs text-blue-400 font-medium">DEMO Account (Virtual)</div>
+              <div className="text-2xl font-mono font-bold tabular-nums text-slate-100 mt-1">
+                {formatBDT(userSession.demoAccount.balance, true)}
+              </div>
+            </div>
+            <span className="text-xs font-mono font-semibold text-blue-300">DEMO</span>
+          </div>
+
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Demo Net Profit / Loss</span>
+            <span
+              className={`font-mono tabular-nums ${
+                userSession.demoAccount.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {userSession.demoAccount.total_pnl >= 0 ? '+' : ''}
+              {formatBDT(userSession.demoAccount.total_pnl, true)}
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Demo funds are isolated for practice trading only. Deposits into Demo Wallet and transfers to Real Wallet are disabled.
+          </p>
+
+          <div className="text-xs text-slate-500 font-mono">
+            Starting Demo Allocation: {formatBDT(userSession.demoAccount.total_deposited, true)}
+          </div>
+        </div>
+      </div>
+
+      {/* Personal Information / KYC + Change Password */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-7 bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <h2 className="text-sm font-display font-semibold text-slate-100">
+              Personal Information &amp; KYC Verification
+            </h2>
+            <span className={`text-xs font-semibold ${kycColor}`}>{kycLabel}</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Full Legal Name</label>
+              <input
+                type="text"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Phone Number</label>
+              <input
+                type="text"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">National ID / Passport (NID)</label>
+              <input
+                type="text"
+                value={nidNumber}
+                onChange={(e) => setNidNumber(e.target.value)}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Country</label>
+              <input
+                type="text"
+                value={country}
+                onChange={(e) => setCountry(e.target.value)}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs text-slate-400 mb-1">Residential Address</label>
+              <input
+                type="text"
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {profileErr && <p className="text-xs text-rose-400">{profileErr}</p>}
+          {profileMsg && <p className="text-xs text-emerald-400">{profileMsg}</p>}
+
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              disabled={savingProfile}
+              onClick={() => handleSaveProfile(false)}
+              className="px-4 py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 transition-colors"
+            >
+              Save Profile
+            </button>
+            <button
+              type="button"
+              disabled={savingProfile}
+              onClick={() => handleSaveProfile(true)}
+              className="px-4 py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+            >
+              Submit for KYC Verification
+            </button>
+          </div>
+        </div>
+
+        {/* Change Password */}
+        <form
+          onSubmit={handleChangePassword}
+          className="lg:col-span-5 bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-3"
+        >
+          <h2 className="text-sm font-display font-semibold text-slate-100 border-b border-slate-800/80 pb-3">
+            Change Password
+          </h2>
+          {userSession.user.is_demo_sandbox === 1 ? (
+            <p className="text-xs text-slate-400 leading-relaxed">
+              You are signed into the shared demo sandbox profile. Register or sign in with a personal trader account to set and rotate a private password.
+            </p>
+          ) : (
+            <>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Current Password</label>
+                <input
+                  type="password"
+                  value={currentPw}
+                  onChange={(e) => setCurrentPw(e.target.value)}
+                  required
+                  className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">New Password (min 8 chars)</label>
+                <input
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  minLength={8}
+                  required
+                  className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Confirm New Password</label>
+                <input
+                  type="password"
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  minLength={8}
+                  required
+                  className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              {pwErr && <p className="text-xs text-rose-400">{pwErr}</p>}
+              {pwMsg && <p className="text-xs text-emerald-400">{pwMsg}</p>}
+              <button
+                type="submit"
+                disabled={savingPw}
+                className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 transition-colors"
+              >
+                {savingPw ? 'Updating...' : 'Update Password'}
+              </button>
+            </>
+          )}
+        </form>
+      </div>
+
+      {/* Transaction History */}
+      <div className="bg-[#111827] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-sm font-display font-semibold text-slate-100">Transaction History</h2>
+          <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-xl">
+            {(
+              [
+                { key: 'DEPOSITS', label: `Deposits (${deposits.length})` },
+                { key: 'WITHDRAWALS', label: `Withdrawals (${withdrawals.length})` },
+                {
+                  key: 'ADJUSTMENTS',
+                  label: `Adjustments (${userSession.balanceAdjustments.length})`,
+                },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTxTab(t.key)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  txTab === t.key ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          {txTab === 'DEPOSITS' ? (
+            deposits.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">No deposits recorded yet.</div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800/80">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium">ID</th>
+                    <th className="py-2.5 px-4 font-medium">Method</th>
+                    <th className="py-2.5 px-4 font-medium">Sender / TxID</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-4 font-medium">Status</th>
+                    <th className="py-2.5 px-4 font-medium">Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {deposits.map((d) => (
+                    <tr key={d.id}>
+                      <td className="py-2.5 px-4 font-mono text-slate-400">#{d.id}</td>
+                      <td className="py-2.5 px-4 text-slate-200">{d.payment_method_name}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-300">
+                        {d.sender_account ? `${d.sender_account} · ` : ''}
+                        {d.transaction_id}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
+                        {formatBDT(d.amount, true)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 font-semibold ${
+                          d.status === 'APPROVED'
+                            ? 'text-emerald-400'
+                            : d.status === 'REJECTED'
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {d.status}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                        {d.created_at}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
+          ) : txTab === 'WITHDRAWALS' ? (
+            withdrawals.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">No withdrawals recorded yet.</div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800/80">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium">ID</th>
+                    <th className="py-2.5 px-4 font-medium">Method</th>
+                    <th className="py-2.5 px-4 font-medium">Account</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-4 font-medium">Status</th>
+                    <th className="py-2.5 px-4 font-medium">Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {withdrawals.map((w) => (
+                    <tr key={w.id}>
+                      <td className="py-2.5 px-4 font-mono text-slate-400">#{w.id}</td>
+                      <td className="py-2.5 px-4 text-slate-200">{w.payment_method_name}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-300">{w.destination_account}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
+                        {formatBDT(w.amount, true)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 font-semibold ${
+                          w.status === 'APPROVED'
+                            ? 'text-emerald-400'
+                            : w.status === 'REJECTED'
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {w.status}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                        {w.created_at}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
+          ) : userSession.balanceAdjustments.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No manual balance adjustments recorded.
+            </div>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-400 border-b border-slate-800/80">
+                <tr>
+                  <th className="py-2.5 px-4 font-medium">Wallet</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Previous</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Change</th>
+                  <th className="py-2.5 px-4 font-medium text-right">New Balance</th>
+                  <th className="py-2.5 px-4 font-medium">Reason</th>
+                  <th className="py-2.5 px-4 font-medium">Date</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {userSession.balanceAdjustments.map((adj) => (
+                  <tr key={adj.id}>
+                    <td className="py-2.5 px-4 text-slate-200">{adj.wallet_type}</td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-400">
+                      {formatBDT(adj.previous_balance, true)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-4 text-right font-mono tabular-nums ${
+                        adj.adjustment_amount >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {adj.adjustment_amount >= 0 ? '+' : ''}
+                      {formatBDT(adj.adjustment_amount, true)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
+                      {formatBDT(adj.new_balance, true)}
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-300">{adj.reason}</td>
+                    <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                      {adj.created_at}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

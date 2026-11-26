@@ -9,6 +9,7 @@ import {
   Lock,
   LogOut,
   QrCode,
+  RefreshCw,
   Scale,
   Settings,
   ShieldCheck,
@@ -25,6 +26,7 @@ import type {
   BalanceAdjustment,
   DepositRequest,
   PaymentMethod,
+  SupportTicket,
   TradePosition,
   WithdrawalRequest,
 } from '../types';
@@ -109,14 +111,19 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [trades, setTrades] = useState<TradePosition[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [roles, setRoles] = useState<Array<{ id: number; name: string; description: string }>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [assets, setAssets] = useState<Asset[]>([]);
+  const [sectionError, setSectionError] = useState<string | null>(null);
+  const [loadingSection, setLoadingSection] = useState(false);
 
   const loadSectionData = async (sec: AdminSection = section) => {
     if (!adminUser) return;
+    setSectionError(null);
+    setLoadingSection(true);
     try {
       if (sec === 'DASHBOARD') {
         const res = await api.admin.getDashboard();
@@ -147,8 +154,12 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         const res = await api.admin.getTrades();
         setTrades(res.trades);
       } else if (sec === 'NOTIFICATIONS') {
-        const res = await api.admin.getNotifications();
-        setNotifications(res.notifications);
+        const [nRes, sRes] = await Promise.all([
+          api.admin.getNotifications(),
+          api.admin.getSupportTickets(),
+        ]);
+        setNotifications(nRes.notifications);
+        setSupportTickets(sRes.tickets);
       } else if (sec === 'SECURITY') {
         const res = await api.admin.getAdmins();
         setAdmins(res.admins);
@@ -165,8 +176,18 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         setSettings(res.settings);
         setAssets(res.assets);
       }
-    } catch {
-      // handled gracefully
+    } catch (err: unknown) {
+      const apiErr = err as Error & { status?: number };
+      if (apiErr?.status === 401) {
+        setAdminToken(null);
+        setAdminUser(null);
+        return;
+      }
+      setSectionError(
+        apiErr instanceof Error ? apiErr.message : 'Failed to load administrator data.'
+      );
+    } finally {
+      setLoadingSection(false);
     }
   };
 
@@ -243,6 +264,33 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
 
       {/* Main Admin Workspace */}
       <div className="lg:col-span-9 xl:col-span-10 space-y-5">
+        <div className="bg-[#111827] border border-slate-800/80 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3 text-slate-300">
+            <span className="font-mono font-semibold text-slate-100">{adminUser.username}</span>
+            <span className="text-slate-600">|</span>
+            <span className="font-mono text-blue-300">{adminUser.roleName}</span>
+            <span className="text-slate-600">|</span>
+            <span className={adminUser.totpEnabled ? 'text-emerald-400' : 'text-amber-400'}>
+              2FA: {adminUser.totpEnabled ? 'Enabled' : 'Not Enrolled'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadSectionData(section)}
+            disabled={loadingSection}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-700/80 text-slate-300 hover:text-white hover:border-slate-600 disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingSection ? 'animate-spin' : ''}`} />
+            <span>{loadingSection ? 'Syncing...' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        {sectionError && (
+          <div className="px-4 py-3 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
+            {sectionError}
+          </div>
+        )}
+
         {section === 'DASHBOARD' && (
           <div className="space-y-5">
             <div>
@@ -422,6 +470,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         {section === 'NOTIFICATIONS' && (
           <AdminNotificationsView
             notifications={notifications}
+            supportTickets={supportTickets}
             onRefresh={() => loadSectionData('NOTIFICATIONS')}
           />
         )}

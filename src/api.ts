@@ -66,12 +66,10 @@ async function request<T>(
 export const api = {
   public: {
     getConfig: () => request<import('./types').PublicConfig>('/api/config/public'),
-    getCandles: (symbol: string) =>
-      request<{
-        asset: import('./types').Asset;
-        currentPrice: number;
-        candles: import('./types').Candle[];
-      }>(`/api/market/candles/${encodeURIComponent(symbol)}`),
+    getCandles: (symbol: string, timeframe: import('./types').CandleTimeframe = '5s') =>
+      request<import('./types').CandlesResponse>(
+        `/api/market/candles/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(timeframe)}`
+      ),
   },
   user: {
     register: (body: {
@@ -98,13 +96,31 @@ export const api = {
     updateProfile: (body: {
       fullName: string;
       phone: string;
+      country?: string;
       nidNumber: string;
       address: string;
+      avatarDataUrl?: string | null;
       submitKyc?: boolean;
     }) =>
       request<{ ok: boolean }>(
         '/api/user/profile',
         { method: 'PUT', body: JSON.stringify(body) },
+        'user'
+      ),
+    changePassword: (currentPassword: string, newPassword: string) =>
+      request<{ ok: boolean; message: string }>(
+        '/api/user/change-password',
+        { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
+        'user'
+      ),
+    getRewards: () =>
+      request<import('./types').RewardsStats>('/api/user/rewards', {}, 'user'),
+    getSupportTickets: () =>
+      request<{ tickets: import('./types').SupportTicket[] }>('/api/user/support', {}, 'user'),
+    submitSupportTicket: (body: { category: string; subject: string; message: string }) =>
+      request<{ ok: boolean; ticketId: number }>(
+        '/api/user/support',
+        { method: 'POST', body: JSON.stringify(body) },
         'user'
       ),
     getNotifications: () =>
@@ -139,13 +155,26 @@ export const api = {
         history: import('./types').TradingHistoryEntry[];
       }>('/api/trades', {}, 'user'),
     submitDeposit: (body: {
-      walletType: 'DEMO' | 'REAL';
+      walletType: 'REAL';
       paymentMethodId: number;
       amount: number;
+      senderAccount: string;
       transactionId: string;
       screenshotDataUrl?: string | null;
     }) =>
-      request<{ depositId: number; status: string; message: string }>(
+      request<{
+        depositId: number;
+        status: string;
+        message: string;
+        deposit: {
+          id: number;
+          amount: number;
+          paymentMethodName: string;
+          senderAccount: string;
+          transactionId: string;
+          status: string;
+        };
+      }>(
         '/api/deposits',
         { method: 'POST', body: JSON.stringify(body) },
         'user'
@@ -153,12 +182,12 @@ export const api = {
     getDeposits: () =>
       request<{ deposits: import('./types').DepositRequest[] }>('/api/deposits', {}, 'user'),
     submitWithdrawal: (body: {
-      walletType: 'DEMO' | 'REAL';
+      walletType: 'REAL';
       paymentMethodId: number;
       destinationAccount: string;
       amount: number;
     }) =>
-      request<{ ok: boolean; message: string }>(
+      request<{ ok: boolean; withdrawalId?: number; message: string }>(
         '/api/withdrawals',
         { method: 'POST', body: JSON.stringify(body) },
         'user'
@@ -332,6 +361,14 @@ export const api = {
     broadcastNotification: (body: { title: string; message: string; targetUserId?: number }) =>
       request<{ ok: boolean }>(
         '/api/admin/notifications/broadcast',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getSupportTickets: () =>
+      request<{ tickets: import('./types').SupportTicket[] }>('/api/admin/support', {}, 'admin'),
+    replySupportTicket: (id: number, body: { reply: string; status: 'REPLIED' | 'CLOSED' }) =>
+      request<{ ok: boolean }>(
+        `/api/admin/support/${id}/reply`,
         { method: 'POST', body: JSON.stringify(body) },
         'admin'
       ),

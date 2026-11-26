@@ -12,6 +12,7 @@ import {
   logAdminAudit,
   requireAdmin,
   signToken,
+  timingSafeEqualStrings,
   verifyTotpCode,
 } from '../auth.ts';
 
@@ -78,8 +79,16 @@ adminRouter.post('/auth/bootstrap', (req, res) => {
   }
 
   const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
-  const chosenPassword = envPw && envPw.length > 0 ? envPw : password;
-  if (typeof chosenPassword !== 'string' || chosenPassword.length < 10) {
+  let chosenPassword = password;
+  if (envPw && envPw.length > 0) {
+    if (typeof password !== 'string' || !timingSafeEqualStrings(password, envPw)) {
+      res.status(401).json({
+        error: 'Provided password does not match the server ADMIN_INITIAL_PASSWORD secret.',
+      });
+      return;
+    }
+    chosenPassword = envPw;
+  } else if (typeof chosenPassword !== 'string' || chosenPassword.length < 10) {
     res.status(400).json({ error: 'Administrator password must be at least 10 characters.' });
     return;
   }
@@ -150,6 +159,50 @@ adminRouter.post('/auth/login', (req, res) => {
   }
 
   const cleanId = identifier.trim().toLowerCase();
+  const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
+
+  // If no admin exists yet and ADMIN_INITIAL_PASSWORD is set on server, allow first-time login directly
+  const adminCount = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
+  if (adminCount === 0 && envPw && envPw.length > 0 && timingSafeEqualStrings(password, envPw)) {
+    const cleanUsername = cleanId.includes('@')
+      ? cleanId.split('@')[0].replace(/[^a-z0-9_]/g, '') || 'superadmin'
+      : cleanId.replace(/[^a-z0-9_]/g, '') || 'superadmin';
+    const cleanEmail = cleanId.includes('@') ? cleanId : `${cleanUsername}@traderxbd.admin`;
+    const superRole = db
+      .prepare("SELECT id, name FROM admin_roles WHERE name = 'SUPER_ADMIN'")
+      .get() as { id: number; name: string };
+    const pwHash = hashPasswordSync(envPw);
+    const ins = db
+      .prepare(`
+        INSERT INTO admin_users (username, email, password_hash, role_id, totp_enabled, last_login_at)
+        VALUES (?, ?, ?, ?, 0, datetime('now'))
+      `)
+      .run(cleanUsername, cleanEmail, pwHash, superRole.id);
+    const adminId = Number(ins.lastInsertRowid);
+    logAdminAudit(adminId, cleanUsername, 'ADMIN_INITIALIZED', 'admin_users', adminId, { via: 'env_password_login' }, req.ip);
+    logAdminAudit(adminId, cleanUsername, 'ADMIN_LOGIN_SUCCESS', 'auth', adminId, {}, req.ip);
+
+    const token = signToken({
+      kind: 'admin',
+      adminId,
+      username: cleanUsername,
+      roleName: superRole.name,
+      exp: Date.now() + 2 * 60 * 60 * 1000,
+    });
+
+    res.json({
+      token,
+      admin: {
+        id: adminId,
+        username: cleanUsername,
+        email: cleanEmail,
+        roleName: superRole.name,
+        totpEnabled: false,
+      },
+    });
+    return;
+  }
+
   const admin = db
     .prepare(`
       SELECT a.*, r.name as role_name
@@ -191,9 +244,8 @@ adminRouter.post('/auth/login', (req, res) => {
     return;
   }
 
-  const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
   const matchesEnvOverride =
-    Boolean(envPw && envPw.length > 0 && admin.role_name === 'SUPER_ADMIN' && password === envPw);
+    Boolean(envPw && envPw.length > 0 && admin.role_name === 'SUPER_ADMIN' && timingSafeEqualStrings(password, envPw));
   const passwordValid = matchesEnvOverride || verifyPasswordSync(password, admin.password_hash);
 
   if (!passwordValid) {
@@ -328,7 +380,7 @@ adminRouter.post('/security/password', requireAdmin(), (req: AuthedRequest, res)
   res.json({ ok: true });
 });
 
-adminRouter.get('/security/admins', requireAdmin(), (_req, res) => {
+adminRouter.get('/security/admins', requireAdmin('*'), (_req, res) => {
   const admins = db
     .prepare(`
       SELECT a.id, a.username, a.email, a.totp_enabled, a.is_active, a.failed_attempts, a.last_login_at, a.created_at,
@@ -480,27 +532,27 @@ adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
 // 2. USERS & ACCOUNT VERIFICATION (KYC)
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/users', requireAdmin(), (req, res) => {
+adminRouter.get('/users', requireAdmin('users:read'), (req, res) => {
   const search = typeof req.query.q === 'string' ? `%${req.query.q.trim()}%` : '%';
   const users = db
     .prepare(`
-      SELECT u.id, u.username, u.email, u.status, u.kyc_status, u.is_demo_sandbox, u.created_at, u.last_login_at,
-             p.full_name, p.phone, p.country, p.nid_number, p.address,
+      SELECT u.id, u.account_uid, u.username, u.email, u.status, u.kyc_status, u.is_demo_sandbox, u.created_at, u.last_login_at,
+             p.full_name, p.phone, p.country, p.nid_number, p.address, p.avatar_data_url,
              da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
-             w.balance as real_balance, w.is_unlocked as real_unlocked, w.compliance_approved as real_compliance_approved
+             w.balance as real_balance, w.locked_balance as real_locked_balance, w.is_unlocked as real_unlocked, w.compliance_approved as real_compliance_approved
       FROM users u
       LEFT JOIN user_profiles p ON u.id = p.user_id
       LEFT JOIN demo_accounts da ON u.id = da.user_id
       LEFT JOIN wallets w ON u.id = w.user_id
-      WHERE u.username LIKE ? OR u.email LIKE ? OR CAST(u.id AS TEXT) LIKE ?
+      WHERE u.username LIKE ? OR u.email LIKE ? OR COALESCE(u.account_uid, '') LIKE ? OR CAST(u.id AS TEXT) LIKE ?
       ORDER BY u.id DESC
     `)
-    .all(search, search, search);
+    .all(search, search, search, search);
 
   res.json({ users });
 });
 
-adminRouter.patch('/users/:id/status', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.patch('/users/:id/status', requireAdmin('users'), (req: AuthedRequest, res) => {
   const userId = Number(req.params.id);
   const { status } = req.body ?? {};
   if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
@@ -512,7 +564,7 @@ adminRouter.patch('/users/:id/status', requireAdmin(), (req: AuthedRequest, res)
   res.json({ ok: true });
 });
 
-adminRouter.patch('/users/:id/kyc', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.patch('/users/:id/kyc', requireAdmin('kyc'), (req: AuthedRequest, res) => {
   const userId = Number(req.params.id);
   const { kycStatus, unlockRealWallet } = req.body ?? {};
   if (!['UNVERIFIED', 'PENDING_KYC', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
@@ -550,10 +602,10 @@ adminRouter.patch('/users/:id/kyc', requireAdmin(), (req: AuthedRequest, res) =>
 // 3. DEPOSIT REQUESTS & ATOMIC APPROVAL WORKFLOW
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/deposits', requireAdmin(), (req, res) => {
+adminRouter.get('/deposits', requireAdmin('deposits'), (req, res) => {
   const status = typeof req.query.status === 'string' ? req.query.status : 'ALL';
   const baseQuery = `
-    SELECT d.*, u.username, u.email, a.username as reviewed_by_username
+    SELECT d.*, u.username, u.email, u.account_uid, a.username as reviewed_by_username
     FROM deposit_requests d
     JOIN users u ON d.user_id = u.id
     LEFT JOIN admin_users a ON d.reviewed_by_admin_id = a.id
@@ -565,7 +617,7 @@ adminRouter.get('/deposits', requireAdmin(), (req, res) => {
   res.json({ deposits: rows });
 });
 
-adminRouter.post('/deposits/:id/approve', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/deposits/:id/approve', requireAdmin('deposits'), (req: AuthedRequest, res) => {
   const depositId = Number(req.params.id);
   const { adminNotes, verifiedProviderRecord } = req.body ?? {};
   const settings = getAllSettings();
@@ -717,7 +769,7 @@ adminRouter.post('/deposits/:id/approve', requireAdmin(), (req: AuthedRequest, r
   }
 });
 
-adminRouter.post('/deposits/:id/reject', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/deposits/:id/reject', requireAdmin('deposits'), (req: AuthedRequest, res) => {
   const depositId = Number(req.params.id);
   const { rejectionReason, adminNotes } = req.body ?? {};
   if (typeof rejectionReason !== 'string' || rejectionReason.trim().length < 3) {
@@ -777,7 +829,7 @@ adminRouter.post('/deposits/:id/reject', requireAdmin(), (req: AuthedRequest, re
   res.json({ ok: true });
 });
 
-adminRouter.post('/deposits/:id/request-info', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/deposits/:id/request-info', requireAdmin('deposits'), (req: AuthedRequest, res) => {
   const depositId = Number(req.params.id);
   const { infoRequestNote, adminNotes } = req.body ?? {};
   if (typeof infoRequestNote !== 'string' || infoRequestNote.trim().length < 3) {
@@ -837,7 +889,7 @@ adminRouter.post('/deposits/:id/request-info', requireAdmin(), (req: AuthedReque
 // 4 & 5. PAYMENT METHODS & QR CODE MANAGEMENT
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/payment-methods', requireAdmin(), (_req, res) => {
+adminRouter.get('/payment-methods', requireAdmin('payments'), (_req, res) => {
   const methods = db
     .prepare(`
       SELECT pm.*, a.username as verified_by_username
@@ -859,7 +911,7 @@ adminRouter.get('/payment-methods', requireAdmin(), (_req, res) => {
   res.json({ methods, qrCodes });
 });
 
-adminRouter.post('/payment-methods', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/payment-methods', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const { code, name, accountLabel, accountValue, channelType, instructions, minDeposit, maxDeposit } =
     req.body ?? {};
   if (typeof code !== 'string' || typeof name !== 'string' || typeof accountValue !== 'string') {
@@ -901,7 +953,7 @@ adminRouter.post('/payment-methods', requireAdmin(), (req: AuthedRequest, res) =
   }
 });
 
-adminRouter.put('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.put('/payment-methods/:id', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const methodId = Number(req.params.id);
   const { name, accountLabel, accountValue, channelType, instructions, isActive, minDeposit, maxDeposit } =
     req.body ?? {};
@@ -975,7 +1027,7 @@ adminRouter.put('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, res
   res.json({ ok: true, accountChanged });
 });
 
-adminRouter.post('/payment-methods/:id/verify', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/payment-methods/:id/verify', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const methodId = Number(req.params.id);
   const { channelType, activateImmediately, ownershipConfirmed } = req.body ?? {};
   if (ownershipConfirmed !== true) {
@@ -1013,7 +1065,7 @@ adminRouter.post('/payment-methods/:id/verify', requireAdmin(), (req: AuthedRequ
   res.json({ ok: true });
 });
 
-adminRouter.delete('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.delete('/payment-methods/:id', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const methodId = Number(req.params.id);
   const usedCount = (
     db.prepare('SELECT COUNT(*) as c FROM deposit_requests WHERE payment_method_id = ?').get(methodId) as {
@@ -1031,7 +1083,7 @@ adminRouter.delete('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, 
   res.json({ ok: true });
 });
 
-adminRouter.post('/qr-codes', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/qr-codes', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const { paymentMethodId, label, imageDataUrl } = req.body ?? {};
   let validUrl = '';
   try {
@@ -1083,7 +1135,7 @@ adminRouter.post('/qr-codes', requireAdmin(), (req: AuthedRequest, res) => {
   res.status(201).json({ ok: true });
 });
 
-adminRouter.delete('/qr-codes/:id', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.delete('/qr-codes/:id', requireAdmin('payments'), (req: AuthedRequest, res) => {
   const qrId = Number(req.params.id);
   db.prepare('DELETE FROM payment_qr_codes WHERE id = ?').run(qrId);
   logAdminAudit(req.admin!.id, req.admin!.username, 'DELETE_QR_CODE', 'payment_qr_codes', qrId, {}, req.ip);
@@ -1094,7 +1146,7 @@ adminRouter.delete('/qr-codes/:id', requireAdmin(), (req: AuthedRequest, res) =>
 // 6. MANUAL BALANCE MANAGEMENT (IMMUTABLE AUDIT LOG)
 // ---------------------------------------------------------------------------
 
-adminRouter.post('/balances/adjust', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/balances/adjust', requireAdmin('balances'), (req: AuthedRequest, res) => {
   const { userId, walletType, newBalance, reason } = req.body ?? {};
   const parsedUserId = Number(userId);
   const parsedNewBalance = Number(newBalance);
@@ -1225,7 +1277,7 @@ adminRouter.post('/balances/adjust', requireAdmin(), (req: AuthedRequest, res) =
   }
 });
 
-adminRouter.get('/balances/history', requireAdmin(), (_req, res) => {
+adminRouter.get('/balances/history', requireAdmin('balances'), (_req, res) => {
   const rows = db
     .prepare(`
       SELECT ba.*, u.username, a.username as admin_username
@@ -1242,10 +1294,10 @@ adminRouter.get('/balances/history', requireAdmin(), (_req, res) => {
 // 7. WITHDRAWAL REQUESTS
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/withdrawals', requireAdmin(), (_req, res) => {
+adminRouter.get('/withdrawals', requireAdmin('withdrawals'), (_req, res) => {
   const rows = db
     .prepare(`
-      SELECT w.*, u.username, u.email, a.username as reviewed_by_username
+      SELECT w.*, u.username, u.email, u.account_uid, a.username as reviewed_by_username
       FROM withdrawal_requests w
       JOIN users u ON w.user_id = u.id
       LEFT JOIN admin_users a ON w.reviewed_by_admin_id = a.id
@@ -1255,7 +1307,7 @@ adminRouter.get('/withdrawals', requireAdmin(), (_req, res) => {
   res.json({ withdrawals: rows });
 });
 
-adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/withdrawals/:id/approve', requireAdmin('withdrawals'), (req: AuthedRequest, res) => {
   const wId = Number(req.params.id);
   const { adminNotes } = req.body ?? {};
   const settings = getAllSettings();
@@ -1268,6 +1320,7 @@ adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest
             user_id: number;
             wallet_type: 'DEMO' | 'REAL';
             amount: number;
+            is_reserved: number;
             status: string;
             payment_method_name: string;
           }
@@ -1287,6 +1340,15 @@ adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest
           wr.amount,
           wr.user_id
         );
+      } else if (wr.is_reserved === 1) {
+        // Amount was reserved in locked_balance when user submitted withdrawal
+        const wallet = db
+          .prepare('SELECT locked_balance FROM wallets WHERE user_id = ?')
+          .get(wr.user_id) as { locked_balance: number };
+        if (wallet.locked_balance < wr.amount) throw new Error('INSUFFICIENT');
+        db.prepare(
+          "UPDATE wallets SET locked_balance = ROUND(MAX(0, locked_balance - ?), 2), updated_at = datetime('now') WHERE user_id = ?"
+        ).run(wr.amount, wr.user_id);
       } else {
         const wallet = db
           .prepare('SELECT balance FROM wallets WHERE user_id = ?')
@@ -1307,9 +1369,20 @@ adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest
       db.prepare(`
         INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
         VALUES ('USER', ?, 'WITHDRAWAL_APPROVED', 'Withdrawal Approved', ?)
-      `).run(wr.user_id, `Your ${wr.wallet_type} withdrawal of ৳${wr.amount.toLocaleString('en-BD')} via ${wr.payment_method_name} was approved.`);
+      `).run(
+        wr.user_id,
+        `Your ${wr.wallet_type} withdrawal #${wId} of ৳${wr.amount.toLocaleString('en-BD')} via ${wr.payment_method_name} was approved.`
+      );
 
-      logAdminAudit(req.admin!.id, req.admin!.username, 'APPROVE_WITHDRAWAL', 'withdrawal_requests', wId, { amount: wr.amount }, req.ip);
+      logAdminAudit(
+        req.admin!.id,
+        req.admin!.username,
+        'APPROVE_WITHDRAWAL',
+        'withdrawal_requests',
+        wId,
+        { amount: wr.amount, reservedReleased: wr.is_reserved === 1 },
+        req.ip
+      );
     });
     tx();
     res.json({ ok: true });
@@ -1327,7 +1400,7 @@ adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest
   }
 });
 
-adminRouter.post('/withdrawals/:id/reject', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/withdrawals/:id/reject', requireAdmin('withdrawals'), (req: AuthedRequest, res) => {
   const wId = Number(req.params.id);
   const { rejectionReason } = req.body ?? {};
   if (typeof rejectionReason !== 'string' || rejectionReason.trim().length < 3) {
@@ -1335,25 +1408,52 @@ adminRouter.post('/withdrawals/:id/reject', requireAdmin(), (req: AuthedRequest,
     return;
   }
   const wr = db.prepare('SELECT * FROM withdrawal_requests WHERE id = ?').get(wId) as
-    | { id: number; user_id: number; status: string; amount: number }
+    | { id: number; user_id: number; wallet_type: string; is_reserved: number; status: string; amount: number }
     | undefined;
   if (!wr || wr.status !== 'PENDING') {
     res.status(404).json({ error: 'Pending withdrawal request not found.' });
     return;
   }
 
-  db.prepare(`
-    UPDATE withdrawal_requests
-    SET status = 'REJECTED', rejection_reason = ?, reviewed_by_admin_id = ?, reviewed_at = datetime('now')
-    WHERE id = ?
-  `).run(rejectionReason.trim(), req.admin!.id, wId);
+  const tx = db.transaction(() => {
+    if (wr.wallet_type === 'REAL' && wr.is_reserved === 1) {
+      db.prepare(`
+        UPDATE wallets
+        SET balance = ROUND(balance + ?, 2),
+            locked_balance = ROUND(MAX(0, locked_balance - ?), 2),
+            updated_at = datetime('now')
+        WHERE user_id = ?
+      `).run(wr.amount, wr.amount, wr.user_id);
+    }
 
-  db.prepare(`
-    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
-    VALUES ('USER', ?, 'WITHDRAWAL_REJECTED', 'Withdrawal Rejected', ?)
-  `).run(wr.user_id, `Your withdrawal of ৳${wr.amount.toLocaleString('en-BD')} was rejected: ${rejectionReason.trim()}`);
+    db.prepare(`
+      UPDATE withdrawal_requests
+      SET status = 'REJECTED', rejection_reason = ?, reviewed_by_admin_id = ?, reviewed_at = datetime('now')
+      WHERE id = ?
+    `).run(rejectionReason.trim(), req.admin!.id, wId);
 
-  logAdminAudit(req.admin!.id, req.admin!.username, 'REJECT_WITHDRAWAL', 'withdrawal_requests', wId, { reason: rejectionReason.trim() }, req.ip);
+    db.prepare(`
+      INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+      VALUES ('USER', ?, 'WITHDRAWAL_REJECTED', 'Withdrawal Rejected', ?)
+    `).run(
+      wr.user_id,
+      `Your withdrawal #${wId} of ৳${wr.amount.toLocaleString('en-BD')} was rejected${
+        wr.is_reserved === 1 ? ' and the reserved amount has been returned to your Real Wallet' : ''
+      }. Reason: ${rejectionReason.trim()}`
+    );
+
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'REJECT_WITHDRAWAL',
+      'withdrawal_requests',
+      wId,
+      { reason: rejectionReason.trim(), refundedReserved: wr.is_reserved === 1 },
+      req.ip
+    );
+  });
+  tx();
+
   res.json({ ok: true });
 });
 
@@ -1361,7 +1461,7 @@ adminRouter.post('/withdrawals/:id/reject', requireAdmin(), (req: AuthedRequest,
 // 8. TRADING HISTORY, NOTIFICATIONS & AUDIT LOGS
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/trades', requireAdmin(), (_req, res) => {
+adminRouter.get('/trades', requireAdmin('trades:read'), (_req, res) => {
   const trades = db
     .prepare(`
       SELECT t.*, u.username
@@ -1373,7 +1473,7 @@ adminRouter.get('/trades', requireAdmin(), (_req, res) => {
   res.json({ trades });
 });
 
-adminRouter.get('/notifications', requireAdmin(), (_req, res) => {
+adminRouter.get('/notifications', requireAdmin('notifications'), (_req, res) => {
   const notifications = db
     .prepare(`
       SELECT * FROM notifications
@@ -1384,12 +1484,12 @@ adminRouter.get('/notifications', requireAdmin(), (_req, res) => {
   res.json({ notifications });
 });
 
-adminRouter.post('/notifications/read', requireAdmin(), (_req, res) => {
+adminRouter.post('/notifications/read', requireAdmin('notifications'), (_req, res) => {
   db.prepare("UPDATE notifications SET is_read = 1 WHERE recipient_type = 'ADMIN'").run();
   res.json({ ok: true });
 });
 
-adminRouter.post('/notifications/broadcast', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.post('/notifications/broadcast', requireAdmin('notifications'), (req: AuthedRequest, res) => {
   const { title, message, targetUserId } = req.body ?? {};
   if (typeof title !== 'string' || !title.trim() || typeof message !== 'string' || !message.trim()) {
     res.status(400).json({ error: 'Title and message are required.' });
@@ -1426,22 +1526,72 @@ adminRouter.post('/notifications/broadcast', requireAdmin(), (req: AuthedRequest
   res.json({ ok: true });
 });
 
-adminRouter.get('/audit-logs', requireAdmin(), (_req, res) => {
+adminRouter.get('/audit-logs', requireAdmin('audit'), (_req, res) => {
   const logs = db.prepare('SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 200').all();
   res.json({ logs });
+});
+
+adminRouter.get('/support', requireAdmin('notifications'), (_req, res) => {
+  const tickets = db
+    .prepare(`
+      SELECT t.*, u.username, u.email, u.account_uid
+      FROM support_tickets t
+      JOIN users u ON t.user_id = u.id
+      ORDER BY t.id DESC LIMIT 100
+    `)
+    .all();
+  res.json({ tickets });
+});
+
+adminRouter.post('/support/:id/reply', requireAdmin('notifications'), (req: AuthedRequest, res) => {
+  const ticketId = Number(req.params.id);
+  const { reply, status } = req.body ?? {};
+  if (typeof reply !== 'string' || reply.trim().length < 2) {
+    res.status(400).json({ error: 'Reply text is required.' });
+    return;
+  }
+  const ticket = db.prepare('SELECT * FROM support_tickets WHERE id = ?').get(ticketId) as
+    | { id: number; user_id: number; subject: string }
+    | undefined;
+  if (!ticket) {
+    res.status(404).json({ error: 'Support ticket not found.' });
+    return;
+  }
+  const nextStatus = status === 'CLOSED' ? 'CLOSED' : 'REPLIED';
+  db.prepare(`
+    UPDATE support_tickets
+    SET admin_reply = ?, status = ?, replied_by_admin_id = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(reply.trim(), nextStatus, req.admin!.id, ticketId);
+
+  db.prepare(`
+    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+    VALUES ('USER', ?, 'SUPPORT_REPLY', ?, ?)
+  `).run(ticket.user_id, `Support Reply (#${ticketId})`, `${ticket.subject}: ${reply.trim()}`);
+
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'REPLY_SUPPORT_TICKET',
+    'support_tickets',
+    ticketId,
+    { status: nextStatus },
+    req.ip
+  );
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
 // 9. SETTINGS, LIMITS & ASSETS CONFIGURATION
 // ---------------------------------------------------------------------------
 
-adminRouter.get('/settings', requireAdmin(), (_req, res) => {
+adminRouter.get('/settings', requireAdmin('*'), (_req, res) => {
   const settings = getAllSettings();
   const assets = db.prepare('SELECT * FROM assets ORDER BY id ASC').all();
   res.json({ settings, assets });
 });
 
-adminRouter.put('/settings', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.put('/settings', requireAdmin('*'), (req: AuthedRequest, res) => {
   const updates = req.body?.settings as Record<string, string> | undefined;
   if (!updates || typeof updates !== 'object') {
     res.status(400).json({ error: 'Settings payload is required.' });
@@ -1505,6 +1655,7 @@ adminRouter.put('/settings', requireAdmin(), (req: AuthedRequest, res) => {
     'kyc_aml_enforced',
     'ledger_audited',
     'security_tested',
+    'require_deposit_screenshot',
     'platform_notice',
   ]);
 
@@ -1529,7 +1680,7 @@ adminRouter.put('/settings', requireAdmin(), (req: AuthedRequest, res) => {
   res.json({ ok: true, settings: getAllSettings() });
 });
 
-adminRouter.put('/assets/:id', requireAdmin(), (req: AuthedRequest, res) => {
+adminRouter.put('/assets/:id', requireAdmin('*'), (req: AuthedRequest, res) => {
   const assetId = Number(req.params.id);
   const { payoutRate, isActive } = req.body ?? {};
   const parsedPayout = Number(payoutRate);

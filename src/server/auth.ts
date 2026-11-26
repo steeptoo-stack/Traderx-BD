@@ -12,6 +12,12 @@ function getSessionSecret(): string {
     : EPHEMERAL_SECRET;
 }
 
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
 export interface UserTokenPayload {
   kind: 'user';
   userId: number;
@@ -137,10 +143,13 @@ export async function generateTotpQrDataUrl(username: string, secret: string): P
 export interface AuthedRequest extends Request {
   user?: {
     id: number;
+    account_uid: string;
     username: string;
     email: string;
     status: string;
     kyc_status: string;
+    is_demo_sandbox: number;
+    created_at: string;
   };
   admin?: {
     id: number;
@@ -164,9 +173,20 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
     return;
   }
   const user = db
-    .prepare('SELECT id, username, email, status, kyc_status FROM users WHERE id = ?')
+    .prepare(
+      'SELECT id, account_uid, username, email, status, kyc_status, is_demo_sandbox, created_at FROM users WHERE id = ?'
+    )
     .get(payload.userId) as
-    | { id: number; username: string; email: string; status: string; kyc_status: string }
+    | {
+        id: number;
+        account_uid: string;
+        username: string;
+        email: string;
+        status: string;
+        kyc_status: string;
+        is_demo_sandbox: number;
+        created_at: string;
+      }
     | undefined;
 
   if (!user || user.status !== 'ACTIVE') {
