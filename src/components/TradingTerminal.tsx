@@ -132,9 +132,9 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     if (!userSession) return;
     try {
       const res = await api.user.getTrades();
-      setOpenPositions(res.openPositions);
-      setClosedPositions(res.closedPositions);
-      setHistory(res.history);
+      setOpenPositions(Array.isArray(res.openPositions) ? res.openPositions : []);
+      setClosedPositions(Array.isArray(res.closedPositions) ? res.closedPositions : []);
+      setHistory(Array.isArray(res.history) ? res.history : []);
     } catch {
       // handled cleanly
     }
@@ -167,10 +167,11 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
   const netProfit = amountValid ? parsedAmount * payoutRate : 0;
 
   const activeSeriesKey = `${selectedAsset?.symbol || selectedSymbol}:${selectedTimeframe}`;
-  const activeSeries = candlesByKey[activeSeriesKey] || {
-    candles: [],
-    hasSufficientHistory: true,
-    loading: true,
+  const rawSeries = candlesByKey?.[activeSeriesKey];
+  const activeSeries = {
+    candles: Array.isArray(rawSeries?.candles) ? rawSeries.candles : [],
+    hasSufficientHistory: rawSeries?.hasSufficientHistory ?? true,
+    loading: rawSeries?.loading ?? !rawSeries,
   };
 
   const currentPrice =

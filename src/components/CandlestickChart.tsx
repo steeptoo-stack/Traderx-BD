@@ -34,14 +34,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   symbol,
   assetName,
   payoutRate,
-  timeframe,
+  timeframe = '5s',
   onSelectTimeframe,
-  candles,
-  hasSufficientHistory,
+  candles = [],
+  hasSufficientHistory = true,
   loading = false,
-  serverTimeOffsetSec,
-  openPositions,
+  serverTimeOffsetSec = 0,
+  openPositions = [],
 }) => {
+  const safeCandles = Array.isArray(candles) ? candles : [];
+  const safeOpenPositions = Array.isArray(openPositions) ? openPositions : [];
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragStateRef = useRef<{ active: boolean; startX: number; startPan: number }>({
@@ -75,7 +77,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const countdownText = formatCandleCountdown(candleRemainingSec, intervalSec);
 
   // Preserve zoom and clamp pan offset cleanly whenever candle count changes across timeframes
-  const maxPan = Math.max(0, candles.length - Math.min(visibleCount, Math.max(1, candles.length)));
+  const maxPan = Math.max(0, safeCandles.length - Math.min(visibleCount, Math.max(1, safeCandles.length)));
   const clampedPan = Math.min(panOffset, maxPan);
 
   useEffect(() => {
@@ -85,14 +87,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   }, [clampedPan, panOffset]);
 
   const slice = useMemo(() => {
-    if (candles.length === 0) return [];
-    const endIdx = Math.max(0, candles.length - clampedPan);
+    if (safeCandles.length === 0) return [];
+    const endIdx = Math.max(0, safeCandles.length - clampedPan);
     const startIdx = Math.max(0, endIdx - visibleCount);
-    return candles.slice(startIdx, endIdx);
-  }, [candles, clampedPan, visibleCount]);
+    return safeCandles.slice(startIdx, endIdx);
+  }, [safeCandles, clampedPan, visibleCount]);
 
-  const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-  const prevCandle = candles.length > 1 ? candles[candles.length - 2] : latestCandle;
+  const latestCandle = safeCandles.length > 0 ? safeCandles[safeCandles.length - 1] : null;
+  const prevCandle = safeCandles.length > 1 ? safeCandles[safeCandles.length - 2] : latestCandle;
   const activeCandle =
     hoverIndex !== null && slice[hoverIndex] ? slice[hoverIndex] : latestCandle;
 
@@ -154,7 +156,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (c.low < minP) minP = c.low;
       if (c.high > maxP) maxP = c.high;
     }
-    for (const pos of openPositions) {
+    for (const pos of safeOpenPositions) {
       if (pos.asset_symbol === symbol) {
         if (pos.entry_price < minP) minP = pos.entry_price;
         if (pos.entry_price > maxP) maxP = pos.entry_price;
@@ -248,7 +250,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
 
     // Open trade entry lines
-    for (const pos of openPositions) {
+    for (const pos of safeOpenPositions) {
       if (pos.asset_symbol !== symbol) continue;
       const yEntry = yForPrice(pos.entry_price);
       const lineCol = pos.direction === 'UP' ? '#10b981' : '#f43f5e';
@@ -318,10 +320,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       ctx.restore();
     }
   }, [
-    candles,
+    safeCandles,
     slice,
     latestCandle,
-    openPositions,
+    safeOpenPositions,
     symbol,
     mousePos,
     visibleCount,
@@ -499,13 +501,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
       {/* Responsive Canvas Viewport */}
       <div ref={containerRef} className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-[480px] w-full">
-        {loading && candles.length === 0 && (
+        {loading && safeCandles.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
             Loading {symbol} ({timeframe}) candles...
           </div>
         )}
 
-        {!loading && candles.length === 0 && (
+        {!loading && safeCandles.length === 0 && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
             <div className="text-sm font-display font-semibold text-slate-200">
               Historical Candle Data Unavailable
@@ -516,9 +518,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
         )}
 
-        {!loading && candles.length > 0 && !hasSufficientHistory && (
+        {!loading && safeCandles.length > 0 && !hasSufficientHistory && (
           <div className="absolute top-2.5 left-3 z-10 max-w-[82%] px-3 py-1.5 rounded-lg bg-[#111827]/90 border border-slate-700/80 text-[11px] text-amber-200 pointer-events-none">
-            Prior historical candles for {timeframe} are unavailable — showing live aggregated interval ({candles.length} candle recorded).
+            Prior historical candles for {timeframe} are unavailable — showing live aggregated interval ({safeCandles.length} candle recorded).
           </div>
         )}
 
@@ -533,7 +535,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           }}
           onMouseMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
-            if (dragStateRef.current.active && candles.length > visibleCount) {
+            if (dragStateRef.current.active && safeCandles.length > visibleCount) {
               const dx = e.clientX - dragStateRef.current.startX;
               const pxPerCandle = Math.max(4, (rect.width - 92) / visibleCount);
               const shift = Math.round(dx / pxPerCandle);
@@ -570,7 +572,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             const touch = e.touches[0];
             if (touch) {
               const rect = e.currentTarget.getBoundingClientRect();
-              if (dragStateRef.current.active && candles.length > visibleCount) {
+              if (dragStateRef.current.active && safeCandles.length > visibleCount) {
                 const dx = touch.clientX - dragStateRef.current.startX;
                 const pxPerCandle = Math.max(4, (rect.width - 78) / visibleCount);
                 const shift = Math.round(dx / pxPerCandle);

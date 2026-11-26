@@ -164,8 +164,8 @@ export default function App() {
       setCandlesByKey((prev) => ({
         ...prev,
         [key]: {
-          candles: res.candles,
-          hasSufficientHistory: res.hasSufficientHistory,
+          candles: Array.isArray(res.candles) ? res.candles : [],
+          hasSufficientHistory: Boolean(res.hasSufficientHistory),
           loading: false,
         },
       }));
