@@ -1,0 +1,468 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  CheckCircle2,
+  CreditCard,
+  FileText,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  QrCode,
+  Scale,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import { api, formatBDT, setAdminToken } from '../api';
+import type {
+  AdminDashboardStats,
+  AdminUserRecord,
+  AppNotification,
+  Asset,
+  BalanceAdjustment,
+  DepositRequest,
+  PaymentMethod,
+  TradePosition,
+  WithdrawalRequest,
+} from '../types';
+import { AdminAuthGate } from './AdminAuthGate';
+import {
+  AdminBalanceView,
+  AdminDepositsView,
+  AdminPaymentMethodsView,
+  AdminQrView,
+} from './AdminFinanceViews';
+import {
+  AdminAuditLogsView,
+  AdminNotificationsView,
+  AdminSecurityView,
+  AdminSettingsView,
+  AdminTradesView,
+  AdminUsersView,
+  AdminWithdrawalsView,
+} from './AdminOperationsViews';
+
+type AdminSection =
+  | 'DASHBOARD'
+  | 'USERS'
+  | 'DEPOSITS'
+  | 'PAYMENT_METHODS'
+  | 'QR_CODES'
+  | 'BALANCE_MANAGEMENT'
+  | 'WITHDRAWALS'
+  | 'TRADING_HISTORY'
+  | 'KYC'
+  | 'NOTIFICATIONS'
+  | 'SECURITY'
+  | 'AUDIT_LOGS'
+  | 'PLATFORM_SETTINGS'
+  | 'DEPOSIT_LIMITS'
+  | 'TRADING_LIMITS';
+
+const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { key: 'DASHBOARD', label: 'Dashboard', icon: LayoutDashboard },
+  { key: 'USERS', label: 'Users', icon: Users },
+  { key: 'DEPOSITS', label: 'Deposit Requests', icon: CheckCircle2 },
+  { key: 'PAYMENT_METHODS', label: 'Payment Methods', icon: CreditCard },
+  { key: 'QR_CODES', label: 'QR Code Management', icon: QrCode },
+  { key: 'BALANCE_MANAGEMENT', label: 'Balance Management', icon: Wallet },
+  { key: 'WITHDRAWALS', label: 'Withdrawal Requests', icon: Scale },
+  { key: 'TRADING_HISTORY', label: 'Trading History', icon: Activity },
+  { key: 'KYC', label: 'Account Verification', icon: ShieldCheck },
+  { key: 'NOTIFICATIONS', label: 'Notifications', icon: Bell },
+  { key: 'SECURITY', label: 'Admin Security', icon: Lock },
+  { key: 'AUDIT_LOGS', label: 'Audit Logs', icon: FileText },
+  { key: 'PLATFORM_SETTINGS', label: 'Platform Settings', icon: Settings },
+  { key: 'DEPOSIT_LIMITS', label: 'Deposit Limits', icon: SlidersHorizontal },
+  { key: 'TRADING_LIMITS', label: 'Trading Limits', icon: SlidersHorizontal },
+];
+
+export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
+  onPublicConfigChanged,
+}) => {
+  const [adminUser, setAdminUser] = useState<AdminUserRecord | null>(null);
+  const [section, setSection] = useState<AdminSection>('DASHBOARD');
+
+  const [stats, setStats] = useState<AdminDashboardStats | null>(null);
+  const [recentDeposits, setRecentDeposits] = useState<DepositRequest[]>([]);
+  const [recentAudits, setRecentAudits] = useState<Array<Record<string, unknown>>>([]);
+  const [users, setUsers] = useState<Array<Record<string, unknown>>>([]);
+  const [deposits, setDeposits] = useState<DepositRequest[]>([]);
+  const [depositStatusFilter, setDepositStatusFilter] = useState('ALL');
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
+  const [qrCodes, setQrCodes] = useState<
+    Array<{
+      id: number;
+      payment_method_id: number;
+      payment_method_name: string;
+      label: string;
+      image_data_url: string;
+      is_active: number;
+      uploaded_by_username: string;
+      created_at: string;
+    }>
+  >([]);
+  const [adjustments, setAdjustments] = useState<BalanceAdjustment[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [trades, setTrades] = useState<TradePosition[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
+  const [roles, setRoles] = useState<Array<{ id: number; name: string; description: string }>>([]);
+  const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
+  const [settings, setSettings] = useState<Record<string, string>>({});
+  const [assets, setAssets] = useState<Asset[]>([]);
+
+  const loadSectionData = async (sec: AdminSection = section) => {
+    if (!adminUser) return;
+    try {
+      if (sec === 'DASHBOARD') {
+        const res = await api.admin.getDashboard();
+        setStats(res.stats);
+        setRecentDeposits(res.recentDeposits);
+        setRecentAudits(res.recentAudits);
+      } else if (sec === 'USERS' || sec === 'KYC') {
+        const res = await api.admin.getUsers();
+        setUsers(res.users);
+      } else if (sec === 'DEPOSITS') {
+        const res = await api.admin.getDeposits(depositStatusFilter);
+        setDeposits(res.deposits);
+      } else if (sec === 'PAYMENT_METHODS' || sec === 'QR_CODES') {
+        const res = await api.admin.getPaymentMethods();
+        setPaymentMethods(res.methods);
+        setQrCodes(res.qrCodes);
+      } else if (sec === 'BALANCE_MANAGEMENT') {
+        const [uRes, bRes] = await Promise.all([
+          api.admin.getUsers(),
+          api.admin.getBalanceHistory(),
+        ]);
+        setUsers(uRes.users);
+        setAdjustments(bRes.adjustments);
+      } else if (sec === 'WITHDRAWALS') {
+        const res = await api.admin.getWithdrawals();
+        setWithdrawals(res.withdrawals);
+      } else if (sec === 'TRADING_HISTORY') {
+        const res = await api.admin.getTrades();
+        setTrades(res.trades);
+      } else if (sec === 'NOTIFICATIONS') {
+        const res = await api.admin.getNotifications();
+        setNotifications(res.notifications);
+      } else if (sec === 'SECURITY') {
+        const res = await api.admin.getAdmins();
+        setAdmins(res.admins);
+        setRoles(res.roles);
+      } else if (sec === 'AUDIT_LOGS') {
+        const res = await api.admin.getAuditLogs();
+        setAuditLogs(res.logs);
+      } else if (
+        sec === 'PLATFORM_SETTINGS' ||
+        sec === 'DEPOSIT_LIMITS' ||
+        sec === 'TRADING_LIMITS'
+      ) {
+        const res = await api.admin.getSettings();
+        setSettings(res.settings);
+        setAssets(res.assets);
+      }
+    } catch {
+      // handled gracefully
+    }
+  };
+
+  useEffect(() => {
+    if (adminUser) {
+      loadSectionData(section);
+    }
+  }, [adminUser, section, depositStatusFilter]);
+
+  if (!adminUser) {
+    return (
+      <div className="py-6">
+        <AdminAuthGate
+          onAuthenticated={(adm) => {
+            setAdminUser(adm);
+          }}
+        />
+      </div>
+    );
+  }
+
+  const refreshAndSyncPublic = async () => {
+    await loadSectionData(section);
+    onPublicConfigChanged();
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      {/* Admin 15-Section Sidebar */}
+      <aside className="lg:col-span-3 xl:col-span-2 bg-[#111827] border border-slate-800/80 rounded-lg p-3 space-y-3">
+        <div className="px-2 py-2 border-b border-slate-800/80">
+          <div className="text-xs font-display font-bold text-slate-100 truncate">
+            {adminUser.username}
+          </div>
+          <div className="text-[11px] font-mono text-blue-400">{adminUser.roleName}</div>
+        </div>
+
+        <nav className="space-y-0.5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setSection(item.key)}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs transition-colors text-left ${
+                  active
+                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="pt-2 border-t border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => {
+              setAdminToken(null);
+              setAdminUser(null);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-xs text-rose-400 hover:bg-rose-950/30 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out Admin</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Admin Workspace */}
+      <div className="lg:col-span-9 xl:col-span-10 space-y-5">
+        {section === 'DASHBOARD' && (
+          <div className="space-y-5">
+            <div>
+              <h1 className="text-xl font-display font-bold text-slate-100">
+                TRADERX BD Admin Dashboard
+              </h1>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Live operational metrics across users, deposits, wallets, and demo trading activity.
+              </p>
+            </div>
+
+            {stats && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {[
+                  { label: 'Total Users', value: String(stats.totalUsers) },
+                  { label: 'Active Users', value: String(stats.activeUsers) },
+                  { label: 'Pending Deposits', value: String(stats.pendingDeposits), accent: 'text-amber-400' },
+                  { label: 'Approved Deposits', value: String(stats.approvedDeposits), accent: 'text-emerald-400' },
+                  { label: 'Rejected Deposits', value: String(stats.rejectedDeposits), accent: 'text-rose-400' },
+                  { label: 'Total Verified Deposits', value: formatBDT(stats.totalVerifiedDeposits, true) },
+                  { label: 'Total Demo Balances', value: formatBDT(stats.totalDemoBalances, true) },
+                  { label: 'Total Demo Volume', value: formatBDT(stats.totalDemoVolume, true) },
+                ].map((kpi) => (
+                  <div
+                    key={kpi.label}
+                    className="bg-[#111827] border border-slate-800/80 rounded-lg p-4"
+                  >
+                    <div className="text-xs text-slate-400">{kpi.label}</div>
+                    <div
+                      className={`text-lg font-mono font-bold tabular-nums mt-1 ${
+                        kpi.accent || 'text-slate-100'
+                      }`}
+                    >
+                      {kpi.value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
+                  <span className="text-xs font-display font-semibold text-slate-100">
+                    Recent Deposit Queue
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSection('DEPOSITS')}
+                    className="text-xs text-blue-400 hover:text-blue-300"
+                  >
+                    Manage All
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-800/60">
+                  {recentDeposits.length === 0 ? (
+                    <div className="p-5 text-center text-xs text-slate-500">
+                      No deposit requests recorded yet.
+                    </div>
+                  ) : (
+                    recentDeposits.map((d) => (
+                      <div key={d.id} className="px-4 py-2.5 flex items-center justify-between text-xs">
+                        <div>
+                          <span className="font-medium text-slate-200">{d.username}</span>{' '}
+                          <span className="text-slate-500">
+                            · {d.payment_method_name} ({d.wallet_type})
+                          </span>
+                        </div>
+                        <div className="font-mono tabular-nums">
+                          <span className="text-slate-100 mr-2">{formatBDT(d.amount)}</span>
+                          <span
+                            className={
+                              d.status === 'APPROVED'
+                                ? 'text-emerald-400'
+                                : d.status === 'REJECTED'
+                                ? 'text-rose-400'
+                                : 'text-amber-400'
+                            }
+                          >
+                            {d.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
+                  <span className="text-xs font-display font-semibold text-slate-100">
+                    Recent Admin Audit Trail
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSection('AUDIT_LOGS')}
+                    className="text-xs text-blue-400 hover:text-blue-300"
+                  >
+                    Full Log
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-800/60">
+                  {recentAudits.map((a) => (
+                    <div key={String(a.id)} className="px-4 py-2.5 flex items-center justify-between text-xs">
+                      <div>
+                        <span className="font-mono text-blue-300">{String(a.action)}</span>
+                        <span className="text-slate-500 ml-2">by {String(a.admin_username)}</span>
+                      </div>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {String(a.created_at)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {section === 'USERS' && (
+          <AdminUsersView
+            users={users}
+            mode="USERS"
+            onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
+            onRefresh={() => loadSectionData('USERS')}
+          />
+        )}
+
+        {section === 'KYC' && (
+          <AdminUsersView
+            users={users}
+            mode="KYC"
+            onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
+            onRefresh={() => loadSectionData('KYC')}
+          />
+        )}
+
+        {section === 'DEPOSITS' && (
+          <AdminDepositsView
+            deposits={deposits}
+            statusFilter={depositStatusFilter}
+            onChangeStatusFilter={setDepositStatusFilter}
+            onRefresh={refreshAndSyncPublic}
+          />
+        )}
+
+        {section === 'PAYMENT_METHODS' && (
+          <AdminPaymentMethodsView methods={paymentMethods} onRefresh={refreshAndSyncPublic} />
+        )}
+
+        {section === 'QR_CODES' && (
+          <AdminQrView
+            methods={paymentMethods}
+            qrCodes={qrCodes}
+            onRefresh={refreshAndSyncPublic}
+          />
+        )}
+
+        {section === 'BALANCE_MANAGEMENT' && (
+          <AdminBalanceView
+            users={users}
+            adjustments={adjustments}
+            onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
+            onRefresh={() => loadSectionData('BALANCE_MANAGEMENT')}
+          />
+        )}
+
+        {section === 'WITHDRAWALS' && (
+          <AdminWithdrawalsView
+            withdrawals={withdrawals}
+            onRefresh={() => loadSectionData('WITHDRAWALS')}
+          />
+        )}
+
+        {section === 'TRADING_HISTORY' && <AdminTradesView trades={trades} />}
+
+        {section === 'NOTIFICATIONS' && (
+          <AdminNotificationsView
+            notifications={notifications}
+            onRefresh={() => loadSectionData('NOTIFICATIONS')}
+          />
+        )}
+
+        {section === 'SECURITY' && (
+          <AdminSecurityView
+            admins={admins}
+            roles={roles}
+            onRefresh={() => loadSectionData('SECURITY')}
+          />
+        )}
+
+        {section === 'AUDIT_LOGS' && <AdminAuditLogsView logs={auditLogs} />}
+
+        {section === 'PLATFORM_SETTINGS' && (
+          <AdminSettingsView
+            mode="PLATFORM"
+            settings={settings}
+            assets={assets}
+            onRefresh={refreshAndSyncPublic}
+          />
+        )}
+
+        {section === 'DEPOSIT_LIMITS' && (
+          <AdminSettingsView
+            mode="DEPOSIT_LIMITS"
+            settings={settings}
+            assets={assets}
+            onRefresh={refreshAndSyncPublic}
+          />
+        )}
+
+        {section === 'TRADING_LIMITS' && (
+          <AdminSettingsView
+            mode="TRADING_LIMITS"
+            settings={settings}
+            assets={assets}
+            onRefresh={refreshAndSyncPublic}
+          />
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "TRADERX BD",
+  "description": "TRADERX BD trading terminal, dual Demo & Real wallet ledger, BDT deposit gateway (Binance, bKash, Nagad, Rocket), and role-based admin operations console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

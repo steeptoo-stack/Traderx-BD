@@ -1,0 +1,1555 @@
+import { Router } from 'express';
+import {
+  db,
+  getAllSettings,
+  hashPasswordSync,
+  verifyPasswordSync,
+} from '../db.ts';
+import {
+  type AuthedRequest,
+  generateTotpQrDataUrl,
+  generateTotpSecret,
+  logAdminAudit,
+  requireAdmin,
+  signToken,
+  verifyTotpCode,
+} from '../auth.ts';
+
+export const adminRouter = Router();
+
+const VALID_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function validateImageDataUrl(val: unknown): string {
+  if (typeof val !== 'string' || !VALID_IMAGE_DATA_URL_RE.test(val)) {
+    throw new Error('Only PNG, JPEG, or WebP QR images are permitted.');
+  }
+  if (val.length > 2_800_000) {
+    throw new Error('QR image exceeds maximum allowed size (2MB).');
+  }
+  return val;
+}
+
+// ---------------------------------------------------------------------------
+// ADMIN AUTHENTICATION, INITIAL SETUP & 2FA
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/auth/status', (_req, res) => {
+  const count = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
+  const envConfigured = Boolean(
+    process.env.ADMIN_INITIAL_PASSWORD && process.env.ADMIN_INITIAL_PASSWORD.trim().length > 0
+  );
+  res.json({
+    initialized: count > 0,
+    envPasswordConfigured: envConfigured,
+  });
+});
+
+// Generates a TOTP secret + QR preview for first-run admin setup (only when no admin exists yet)
+adminRouter.post('/auth/bootstrap-totp-preview', async (req, res) => {
+  const count = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
+  if (count > 0) {
+    res.status(403).json({ error: 'Administrator account is already initialized.' });
+    return;
+  }
+  const username =
+    typeof req.body?.username === 'string' && req.body.username.trim().length >= 3
+      ? req.body.username.trim()
+      : 'superadmin';
+  const secret = generateTotpSecret();
+  const qrDataUrl = await generateTotpQrDataUrl(username, secret);
+  res.json({ secret, qrDataUrl });
+});
+
+adminRouter.post('/auth/bootstrap', (req, res) => {
+  const count = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
+  if (count > 0) {
+    res.status(403).json({ error: 'Initial administrator has already been configured.' });
+    return;
+  }
+
+  const { username, email, password, totpSecret, totpCode } = req.body ?? {};
+  if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username.trim())) {
+    res.status(400).json({ error: 'Admin username must be 3–24 alphanumeric/underscore characters.' });
+    return;
+  }
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    res.status(400).json({ error: 'Valid administrator email is required.' });
+    return;
+  }
+
+  const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
+  const chosenPassword = envPw && envPw.length > 0 ? envPw : password;
+  if (typeof chosenPassword !== 'string' || chosenPassword.length < 10) {
+    res.status(400).json({ error: 'Administrator password must be at least 10 characters.' });
+    return;
+  }
+
+  const cleanUsername = username.trim().toLowerCase();
+  const cleanEmail = email.trim().toLowerCase();
+
+  let enableTotp = 0;
+  let storedSecret: string | null = null;
+  if (typeof totpSecret === 'string' && totpSecret.length >= 16) {
+    if (typeof totpCode !== 'string' || !verifyTotpCode(totpSecret, totpCode)) {
+      res.status(400).json({ error: 'Invalid 6-digit 2FA verification code for the provided secret.' });
+      return;
+    }
+    enableTotp = 1;
+    storedSecret = totpSecret;
+  }
+
+  const superRole = db
+    .prepare("SELECT id, name FROM admin_roles WHERE name = 'SUPER_ADMIN'")
+    .get() as { id: number; name: string };
+
+  const pwHash = hashPasswordSync(chosenPassword);
+
+  const insertRes = db
+    .prepare(`
+      INSERT INTO admin_users (username, email, password_hash, role_id, totp_secret, totp_enabled, last_login_at)
+      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+    `)
+    .run(cleanUsername, cleanEmail, pwHash, superRole.id, storedSecret, enableTotp);
+
+  const adminId = Number(insertRes.lastInsertRowid);
+  logAdminAudit(
+    adminId,
+    cleanUsername,
+    'ADMIN_INITIALIZED',
+    'admin_users',
+    adminId,
+    { role: 'SUPER_ADMIN', totpEnabled: Boolean(enableTotp) },
+    req.ip
+  );
+
+  const token = signToken({
+    kind: 'admin',
+    adminId,
+    username: cleanUsername,
+    roleName: superRole.name,
+    exp: Date.now() + 2 * 60 * 60 * 1000,
+  });
+
+  res.status(201).json({
+    token,
+    admin: {
+      id: adminId,
+      username: cleanUsername,
+      email: cleanEmail,
+      roleName: superRole.name,
+      totpEnabled: Boolean(enableTotp),
+    },
+  });
+});
+
+adminRouter.post('/auth/login', (req, res) => {
+  const { identifier, password, totpCode } = req.body ?? {};
+  if (typeof identifier !== 'string' || typeof password !== 'string') {
+    res.status(400).json({ error: 'Username/email and password are required.' });
+    return;
+  }
+
+  const cleanId = identifier.trim().toLowerCase();
+  const admin = db
+    .prepare(`
+      SELECT a.*, r.name as role_name
+      FROM admin_users a
+      JOIN admin_roles r ON a.role_id = r.id
+      WHERE lower(a.username) = ? OR lower(a.email) = ?
+    `)
+    .get(cleanId, cleanId) as
+    | {
+        id: number;
+        username: string;
+        email: string;
+        password_hash: string;
+        role_name: string;
+        totp_secret: string | null;
+        totp_enabled: number;
+        is_active: number;
+        failed_attempts: number;
+        locked_until: string | null;
+      }
+    | undefined;
+
+  if (!admin) {
+    logAdminAudit(null, cleanId, 'ADMIN_LOGIN_FAILED', 'auth', cleanId, { reason: 'unknown_user' }, req.ip);
+    res.status(401).json({ error: 'Invalid administrator credentials.' });
+    return;
+  }
+
+  if (!admin.is_active) {
+    res.status(403).json({ error: 'This administrator account has been disabled.' });
+    return;
+  }
+
+  if (admin.locked_until && new Date(admin.locked_until).getTime() > Date.now()) {
+    const minsLeft = Math.ceil((new Date(admin.locked_until).getTime() - Date.now()) / 60000);
+    res.status(429).json({
+      error: `Account temporarily locked due to repeated failed attempts. Try again in ${minsLeft} minute(s).`,
+    });
+    return;
+  }
+
+  const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
+  const matchesEnvOverride =
+    Boolean(envPw && envPw.length > 0 && admin.role_name === 'SUPER_ADMIN' && password === envPw);
+  const passwordValid = matchesEnvOverride || verifyPasswordSync(password, admin.password_hash);
+
+  if (!passwordValid) {
+    const nextAttempts = admin.failed_attempts + 1;
+    const lockUntil =
+      nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+    db.prepare('UPDATE admin_users SET failed_attempts = ?, locked_until = ? WHERE id = ?').run(
+      nextAttempts,
+      lockUntil,
+      admin.id
+    );
+    logAdminAudit(
+      admin.id,
+      admin.username,
+      'ADMIN_LOGIN_FAILED',
+      'auth',
+      admin.id,
+      { attempts: nextAttempts, locked: Boolean(lockUntil) },
+      req.ip
+    );
+    res.status(401).json({
+      error: lockUntil
+        ? 'Too many failed attempts. Account locked for 15 minutes.'
+        : `Invalid credentials. ${Math.max(0, 5 - nextAttempts)} attempt(s) remaining before lockout.`,
+    });
+    return;
+  }
+
+  if (admin.totp_enabled === 1 && admin.totp_secret) {
+    if (typeof totpCode !== 'string' || !totpCode.trim()) {
+      res.status(401).json({ requires2FA: true, error: 'Two-factor authentication code is required.' });
+      return;
+    }
+    if (!verifyTotpCode(admin.totp_secret, totpCode)) {
+      const nextAttempts = admin.failed_attempts + 1;
+      const lockUntil =
+        nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+      db.prepare('UPDATE admin_users SET failed_attempts = ?, locked_until = ? WHERE id = ?').run(
+        nextAttempts,
+        lockUntil,
+        admin.id
+      );
+      logAdminAudit(
+        admin.id,
+        admin.username,
+        'ADMIN_2FA_FAILED',
+        'auth',
+        admin.id,
+        { attempts: nextAttempts },
+        req.ip
+      );
+      res.status(401).json({ requires2FA: true, error: 'Invalid 6-digit 2FA verification code.' });
+      return;
+    }
+  }
+
+  db.prepare(
+    "UPDATE admin_users SET failed_attempts = 0, locked_until = NULL, last_login_at = datetime('now') WHERE id = ?"
+  ).run(admin.id);
+
+  logAdminAudit(admin.id, admin.username, 'ADMIN_LOGIN_SUCCESS', 'auth', admin.id, {}, req.ip);
+
+  const token = signToken({
+    kind: 'admin',
+    adminId: admin.id,
+    username: admin.username,
+    roleName: admin.role_name,
+    exp: Date.now() + 2 * 60 * 60 * 1000,
+  });
+
+  res.json({
+    token,
+    admin: {
+      id: admin.id,
+      username: admin.username,
+      email: admin.email,
+      roleName: admin.role_name,
+      totpEnabled: Boolean(admin.totp_enabled),
+    },
+  });
+});
+
+adminRouter.get('/auth/me', requireAdmin(), (req: AuthedRequest, res) => {
+  const row = db
+    .prepare('SELECT id, username, email, totp_enabled, last_login_at, created_at FROM admin_users WHERE id = ?')
+    .get(req.admin!.id) as Record<string, unknown>;
+  res.json({ admin: { ...row, roleName: req.admin!.roleName, permissions: req.admin!.permissions } });
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN SECURITY, 2FA SETUP & RBAC
+// ---------------------------------------------------------------------------
+
+adminRouter.post('/security/totp/setup', requireAdmin(), async (req: AuthedRequest, res) => {
+  const secret = generateTotpSecret();
+  db.prepare('UPDATE admin_users SET totp_secret = ? WHERE id = ?').run(secret, req.admin!.id);
+  const qrDataUrl = await generateTotpQrDataUrl(req.admin!.username, secret);
+  res.json({ secret, qrDataUrl });
+});
+
+adminRouter.post('/security/totp/verify', requireAdmin(), (req: AuthedRequest, res) => {
+  const { code } = req.body ?? {};
+  const row = db
+    .prepare('SELECT totp_secret FROM admin_users WHERE id = ?')
+    .get(req.admin!.id) as { totp_secret: string | null } | undefined;
+
+  if (!row?.totp_secret || typeof code !== 'string' || !verifyTotpCode(row.totp_secret, code)) {
+    res.status(400).json({ error: 'Invalid 6-digit verification code.' });
+    return;
+  }
+  db.prepare('UPDATE admin_users SET totp_enabled = 1 WHERE id = ?').run(req.admin!.id);
+  logAdminAudit(req.admin!.id, req.admin!.username, 'ENABLE_2FA', 'admin_users', req.admin!.id, {}, req.ip);
+  res.json({ ok: true });
+});
+
+adminRouter.post('/security/password', requireAdmin(), (req: AuthedRequest, res) => {
+  const { currentPassword, newPassword } = req.body ?? {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 10) {
+    res.status(400).json({ error: 'New password must be at least 10 characters.' });
+    return;
+  }
+  const row = db.prepare('SELECT password_hash FROM admin_users WHERE id = ?').get(req.admin!.id) as {
+    password_hash: string;
+  };
+  if (!verifyPasswordSync(currentPassword, row.password_hash)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+  const newHash = hashPasswordSync(newPassword);
+  db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').run(newHash, req.admin!.id);
+  logAdminAudit(req.admin!.id, req.admin!.username, 'CHANGE_PASSWORD', 'admin_users', req.admin!.id, {}, req.ip);
+  res.json({ ok: true });
+});
+
+adminRouter.get('/security/admins', requireAdmin(), (_req, res) => {
+  const admins = db
+    .prepare(`
+      SELECT a.id, a.username, a.email, a.totp_enabled, a.is_active, a.failed_attempts, a.last_login_at, a.created_at,
+             r.name as role_name, r.description as role_description
+      FROM admin_users a
+      JOIN admin_roles r ON a.role_id = r.id
+      ORDER BY a.id ASC
+    `)
+    .all();
+  const roles = db.prepare('SELECT * FROM admin_roles ORDER BY id ASC').all();
+  res.json({ admins, roles });
+});
+
+adminRouter.post('/security/admins', requireAdmin('*'), (req: AuthedRequest, res) => {
+  const { username, email, password, roleId } = req.body ?? {};
+  if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username.trim())) {
+    res.status(400).json({ error: 'Invalid admin username.' });
+    return;
+  }
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    res.status(400).json({ error: 'Invalid email address.' });
+    return;
+  }
+  if (typeof password !== 'string' || password.length < 10) {
+    res.status(400).json({ error: 'Password must be at least 10 characters.' });
+    return;
+  }
+  const role = db.prepare('SELECT id, name FROM admin_roles WHERE id = ?').get(Number(roleId)) as
+    | { id: number; name: string }
+    | undefined;
+  if (!role) {
+    res.status(404).json({ error: 'Selected role not found.' });
+    return;
+  }
+
+  const pwHash = hashPasswordSync(password);
+  try {
+    const resInsert = db
+      .prepare('INSERT INTO admin_users (username, email, password_hash, role_id) VALUES (?, ?, ?, ?)')
+      .run(username.trim().toLowerCase(), email.trim().toLowerCase(), pwHash, role.id);
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'CREATE_ADMIN',
+      'admin_users',
+      Number(resInsert.lastInsertRowid),
+      { username: username.trim().toLowerCase(), role: role.name },
+      req.ip
+    );
+    res.status(201).json({ ok: true });
+  } catch {
+    res.status(409).json({ error: 'Admin username or email already exists.' });
+  }
+});
+
+adminRouter.patch('/security/admins/:id/toggle', requireAdmin('*'), (req: AuthedRequest, res) => {
+  const targetId = Number(req.params.id);
+  if (targetId === req.admin!.id) {
+    res.status(400).json({ error: 'You cannot disable your own active session account.' });
+    return;
+  }
+  const target = db.prepare('SELECT id, is_active, username FROM admin_users WHERE id = ?').get(targetId) as
+    | { id: number; is_active: number; username: string }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'Admin not found.' });
+    return;
+  }
+  const nextActive = target.is_active ? 0 : 1;
+  db.prepare('UPDATE admin_users SET is_active = ? WHERE id = ?').run(nextActive, targetId);
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    nextActive ? 'ENABLE_ADMIN' : 'DISABLE_ADMIN',
+    'admin_users',
+    targetId,
+    { username: target.username },
+    req.ip
+  );
+  res.json({ ok: true, isActive: Boolean(nextActive) });
+});
+
+// ---------------------------------------------------------------------------
+// 1. DASHBOARD STATISTICS
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
+  const totalUsers = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+  const activeUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'ACTIVE'").get() as { c: number }).c;
+  const pendingDeposits = (
+    db.prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE status IN ('PENDING', 'INFO_REQUESTED')").get() as {
+      c: number;
+    }
+  ).c;
+  const approvedDeposits = (
+    db.prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE status = 'APPROVED'").get() as { c: number }
+  ).c;
+  const rejectedDeposits = (
+    db.prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE status = 'REJECTED'").get() as { c: number }
+  ).c;
+  const totalVerifiedDeposits = (
+    db.prepare("SELECT COALESCE(SUM(amount), 0) as s FROM deposit_transactions WHERE wallet_type = 'REAL'").get() as {
+      s: number;
+    }
+  ).s;
+  const totalDemoDeposits = (
+    db.prepare("SELECT COALESCE(SUM(amount), 0) as s FROM deposit_transactions WHERE wallet_type = 'DEMO'").get() as {
+      s: number;
+    }
+  ).s;
+  const totalDemoBalances = (
+    db.prepare('SELECT COALESCE(SUM(balance), 0) as s FROM demo_accounts').get() as { s: number }
+  ).s;
+  const totalDemoVolume = (
+    db.prepare('SELECT COALESCE(SUM(amount), 0) as s FROM demo_trades').get() as { s: number }
+  ).s;
+
+  const recentDeposits = db
+    .prepare(`
+      SELECT d.id, d.user_id, u.username, d.wallet_type, d.payment_method_name, d.amount, d.transaction_id, d.status, d.created_at
+      FROM deposit_requests d
+      JOIN users u ON d.user_id = u.id
+      ORDER BY d.id DESC LIMIT 8
+    `)
+    .all();
+
+  const recentAudits = db
+    .prepare('SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 10')
+    .all();
+
+  res.json({
+    stats: {
+      totalUsers,
+      activeUsers,
+      pendingDeposits,
+      approvedDeposits,
+      rejectedDeposits,
+      totalVerifiedDeposits,
+      totalDemoDeposits,
+      totalDemoBalances,
+      totalDemoVolume,
+    },
+    recentDeposits,
+    recentAudits,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. USERS & ACCOUNT VERIFICATION (KYC)
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/users', requireAdmin(), (req, res) => {
+  const search = typeof req.query.q === 'string' ? `%${req.query.q.trim()}%` : '%';
+  const users = db
+    .prepare(`
+      SELECT u.id, u.username, u.email, u.status, u.kyc_status, u.is_demo_sandbox, u.created_at, u.last_login_at,
+             p.full_name, p.phone, p.country, p.nid_number, p.address,
+             da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
+             w.balance as real_balance, w.is_unlocked as real_unlocked, w.compliance_approved as real_compliance_approved
+      FROM users u
+      LEFT JOIN user_profiles p ON u.id = p.user_id
+      LEFT JOIN demo_accounts da ON u.id = da.user_id
+      LEFT JOIN wallets w ON u.id = w.user_id
+      WHERE u.username LIKE ? OR u.email LIKE ? OR CAST(u.id AS TEXT) LIKE ?
+      ORDER BY u.id DESC
+    `)
+    .all(search, search, search);
+
+  res.json({ users });
+});
+
+adminRouter.patch('/users/:id/status', requireAdmin(), (req: AuthedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { status } = req.body ?? {};
+  if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
+    res.status(400).json({ error: 'Status must be ACTIVE or SUSPENDED.' });
+    return;
+  }
+  db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
+  logAdminAudit(req.admin!.id, req.admin!.username, 'UPDATE_USER_STATUS', 'users', userId, { status }, req.ip);
+  res.json({ ok: true });
+});
+
+adminRouter.patch('/users/:id/kyc', requireAdmin(), (req: AuthedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { kycStatus, unlockRealWallet } = req.body ?? {};
+  if (!['UNVERIFIED', 'PENDING_KYC', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
+    res.status(400).json({ error: 'Invalid KYC status.' });
+    return;
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare('UPDATE users SET kyc_status = ? WHERE id = ?').run(kycStatus, userId);
+    if (kycStatus === 'VERIFIED' && unlockRealWallet === true) {
+      db.prepare('UPDATE wallets SET compliance_approved = 1, is_unlocked = 1, updated_at = datetime(\'now\') WHERE user_id = ?').run(userId);
+    } else if (kycStatus !== 'VERIFIED') {
+      db.prepare('UPDATE wallets SET compliance_approved = 0, is_unlocked = 0, updated_at = datetime(\'now\') WHERE user_id = ?').run(userId);
+    }
+    db.prepare(`
+      INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+      VALUES ('USER', ?, 'SECURITY_ALERT', 'Account Verification Updated', ?)
+    `).run(userId, `Your identity verification (KYC) status was updated to ${kycStatus}.`);
+  });
+  tx();
+
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'UPDATE_USER_KYC',
+    'users',
+    userId,
+    { kycStatus, unlockRealWallet: Boolean(unlockRealWallet) },
+    req.ip
+  );
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 3. DEPOSIT REQUESTS & ATOMIC APPROVAL WORKFLOW
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/deposits', requireAdmin(), (req, res) => {
+  const status = typeof req.query.status === 'string' ? req.query.status : 'ALL';
+  const baseQuery = `
+    SELECT d.*, u.username, u.email, a.username as reviewed_by_username
+    FROM deposit_requests d
+    JOIN users u ON d.user_id = u.id
+    LEFT JOIN admin_users a ON d.reviewed_by_admin_id = a.id
+  `;
+  const rows =
+    status !== 'ALL'
+      ? db.prepare(`${baseQuery} WHERE d.status = ? ORDER BY d.id DESC`).all(status)
+      : db.prepare(`${baseQuery} ORDER BY d.id DESC`).all();
+  res.json({ deposits: rows });
+});
+
+adminRouter.post('/deposits/:id/approve', requireAdmin(), (req: AuthedRequest, res) => {
+  const depositId = Number(req.params.id);
+  const { adminNotes, verifiedProviderRecord } = req.body ?? {};
+  const settings = getAllSettings();
+
+  try {
+    const tx = db.transaction(() => {
+      const dep = db
+        .prepare('SELECT * FROM deposit_requests WHERE id = ?')
+        .get(depositId) as
+        | {
+            id: number;
+            user_id: number;
+            wallet_type: 'DEMO' | 'REAL';
+            payment_method_id: number;
+            payment_method_name: string;
+            amount: number;
+            transaction_id: string;
+            status: string;
+          }
+        | undefined;
+
+      if (!dep) throw new Error('NOT_FOUND');
+      if (dep.status !== 'PENDING' && dep.status !== 'INFO_REQUESTED') {
+        throw new Error('ALREADY_PROCESSED');
+      }
+
+      const existingLedger = db
+        .prepare('SELECT id FROM deposit_transactions WHERE deposit_request_id = ? OR lower(transaction_id) = lower(?)')
+        .get(dep.id, dep.transaction_id);
+      if (existingLedger) {
+        throw new Error('DUPLICATE_CREDIT_BLOCKED');
+      }
+
+      if (dep.wallet_type === 'REAL') {
+        if (settings.real_money_enabled !== 'true') {
+          throw new Error('REAL_MONEY_DISABLED');
+        }
+        if (verifiedProviderRecord !== true) {
+          throw new Error('PROVIDER_VERIFICATION_REQUIRED');
+        }
+        const pm = db
+          .prepare('SELECT verification_status, is_active FROM payment_methods WHERE id = ?')
+          .get(dep.payment_method_id) as { verification_status: string; is_active: number } | undefined;
+        if (!pm || pm.verification_status !== 'VERIFIED' || pm.is_active !== 1) {
+          throw new Error('METHOD_NOT_VERIFIED');
+        }
+      }
+
+      let balanceBefore = 0;
+      let balanceAfter = 0;
+
+      if (dep.wallet_type === 'DEMO') {
+        const acct = db
+          .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
+          .get(dep.user_id) as { balance: number };
+        balanceBefore = acct.balance;
+        balanceAfter = Number((acct.balance + dep.amount).toFixed(2));
+        db.prepare(`
+          UPDATE demo_accounts
+          SET balance = ?, total_deposited = ROUND(total_deposited + ?, 2), updated_at = datetime('now')
+          WHERE user_id = ?
+        `).run(balanceAfter, dep.amount, dep.user_id);
+      } else {
+        const wallet = db
+          .prepare('SELECT balance, is_unlocked, compliance_approved FROM wallets WHERE user_id = ?')
+          .get(dep.user_id) as { balance: number; is_unlocked: number; compliance_approved: number };
+        if (!wallet || !wallet.is_unlocked || !wallet.compliance_approved) {
+          throw new Error('USER_REAL_WALLET_LOCKED');
+        }
+        balanceBefore = wallet.balance;
+        balanceAfter = Number((wallet.balance + dep.amount).toFixed(2));
+        db.prepare(`
+          UPDATE wallets
+          SET balance = ?, updated_at = datetime('now')
+          WHERE user_id = ?
+        `).run(balanceAfter, dep.user_id);
+      }
+
+      db.prepare(`
+        UPDATE deposit_requests
+        SET status = 'APPROVED',
+            admin_notes = ?,
+            reviewed_by_admin_id = ?,
+            reviewed_at = datetime('now')
+        WHERE id = ?
+      `).run(typeof adminNotes === 'string' ? adminNotes.trim() : '', req.admin!.id, dep.id);
+
+      db.prepare(`
+        INSERT INTO deposit_transactions (
+          deposit_request_id, user_id, wallet_type, amount, balance_before, balance_after,
+          payment_method_name, transaction_id, approved_by_admin_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        dep.id,
+        dep.user_id,
+        dep.wallet_type,
+        dep.amount,
+        balanceBefore,
+        balanceAfter,
+        dep.payment_method_name,
+        dep.transaction_id,
+        req.admin!.id
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'DEPOSIT_APPROVED', 'Deposit Approved', ?)
+      `).run(
+        dep.user_id,
+        `Your ${dep.wallet_type} deposit of ৳${dep.amount.toLocaleString('en-BD')} via ${dep.payment_method_name} (TxID: ${dep.transaction_id}) was APPROVED. New balance: ৳${balanceAfter.toLocaleString('en-BD')}.`
+      );
+
+      logAdminAudit(
+        req.admin!.id,
+        req.admin!.username,
+        'APPROVE_DEPOSIT',
+        'deposit_requests',
+        dep.id,
+        {
+          userId: dep.user_id,
+          walletType: dep.wallet_type,
+          amount: dep.amount,
+          transactionId: dep.transaction_id,
+          balanceBefore,
+          balanceAfter,
+        },
+        req.ip
+      );
+    });
+
+    tx();
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    const code = err instanceof Error ? err.message : '';
+    const map: Record<string, [number, string]> = {
+      NOT_FOUND: [404, 'Deposit request not found.'],
+      ALREADY_PROCESSED: [409, 'This deposit request has already been finalized.'],
+      DUPLICATE_CREDIT_BLOCKED: [409, 'Duplicate transaction ID or credit detected. Operation blocked.'],
+      REAL_MONEY_DISABLED: [403, 'Real-money processing is disabled in Platform Settings.'],
+      PROVIDER_VERIFICATION_REQUIRED: [
+        400,
+        'Confirm verification against authorized provider records before approving a real-money deposit.',
+      ],
+      METHOD_NOT_VERIFIED: [403, 'Payment method must be verified and activated before real-money credit.'],
+      USER_REAL_WALLET_LOCKED: [403, 'Target user Real Wallet is locked pending KYC/compliance approval.'],
+    };
+    const [statusCode, message] = map[code] || [500, 'Failed to approve deposit.'];
+    res.status(statusCode).json({ error: message });
+  }
+});
+
+adminRouter.post('/deposits/:id/reject', requireAdmin(), (req: AuthedRequest, res) => {
+  const depositId = Number(req.params.id);
+  const { rejectionReason, adminNotes } = req.body ?? {};
+  if (typeof rejectionReason !== 'string' || rejectionReason.trim().length < 3) {
+    res.status(400).json({ error: 'A clear rejection reason is required.' });
+    return;
+  }
+
+  const dep = db.prepare('SELECT * FROM deposit_requests WHERE id = ?').get(depositId) as
+    | { id: number; user_id: number; status: string; amount: number; payment_method_name: string; transaction_id: string }
+    | undefined;
+
+  if (!dep) {
+    res.status(404).json({ error: 'Deposit request not found.' });
+    return;
+  }
+  if (dep.status !== 'PENDING' && dep.status !== 'INFO_REQUESTED') {
+    res.status(409).json({ error: 'This deposit request is already finalized.' });
+    return;
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE deposit_requests
+      SET status = 'REJECTED',
+          rejection_reason = ?,
+          admin_notes = ?,
+          reviewed_by_admin_id = ?,
+          reviewed_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      rejectionReason.trim(),
+      typeof adminNotes === 'string' ? adminNotes.trim() : '',
+      req.admin!.id,
+      depositId
+    );
+
+    db.prepare(`
+      INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+      VALUES ('USER', ?, 'DEPOSIT_REJECTED', 'Deposit Rejected', ?)
+    `).run(
+      dep.user_id,
+      `Your deposit request of ৳${dep.amount.toLocaleString('en-BD')} via ${dep.payment_method_name} (TxID: ${dep.transaction_id}) was REJECTED. Reason: ${rejectionReason.trim()}`
+    );
+
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'REJECT_DEPOSIT',
+      'deposit_requests',
+      depositId,
+      { reason: rejectionReason.trim(), amount: dep.amount, transactionId: dep.transaction_id },
+      req.ip
+    );
+  });
+  tx();
+
+  res.json({ ok: true });
+});
+
+adminRouter.post('/deposits/:id/request-info', requireAdmin(), (req: AuthedRequest, res) => {
+  const depositId = Number(req.params.id);
+  const { infoRequestNote, adminNotes } = req.body ?? {};
+  if (typeof infoRequestNote !== 'string' || infoRequestNote.trim().length < 3) {
+    res.status(400).json({ error: 'Enter the additional information required from the user.' });
+    return;
+  }
+
+  const dep = db.prepare('SELECT * FROM deposit_requests WHERE id = ?').get(depositId) as
+    | { id: number; user_id: number; status: string; transaction_id: string }
+    | undefined;
+  if (!dep) {
+    res.status(404).json({ error: 'Deposit request not found.' });
+    return;
+  }
+  if (dep.status === 'APPROVED' || dep.status === 'REJECTED') {
+    res.status(409).json({ error: 'Finalized deposits cannot be changed.' });
+    return;
+  }
+
+  db.prepare(`
+    UPDATE deposit_requests
+    SET status = 'INFO_REQUESTED',
+        info_request_note = ?,
+        admin_notes = ?,
+        reviewed_by_admin_id = ?,
+        reviewed_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    infoRequestNote.trim(),
+    typeof adminNotes === 'string' ? adminNotes.trim() : '',
+    req.admin!.id,
+    depositId
+  );
+
+  db.prepare(`
+    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+    VALUES ('USER', ?, 'DEPOSIT_INFO_REQUESTED', 'Additional Deposit Info Needed', ?)
+  `).run(
+    dep.user_id,
+    `Admin requested additional proof for TxID ${dep.transaction_id}: ${infoRequestNote.trim()}`
+  );
+
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'REQUEST_DEPOSIT_INFO',
+    'deposit_requests',
+    depositId,
+    { infoRequestNote: infoRequestNote.trim() },
+    req.ip
+  );
+
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 4 & 5. PAYMENT METHODS & QR CODE MANAGEMENT
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/payment-methods', requireAdmin(), (_req, res) => {
+  const methods = db
+    .prepare(`
+      SELECT pm.*, a.username as verified_by_username
+      FROM payment_methods pm
+      LEFT JOIN admin_users a ON pm.verified_by_admin_id = a.id
+      ORDER BY pm.display_order ASC, pm.id ASC
+    `)
+    .all();
+  const qrCodes = db
+    .prepare(`
+      SELECT qr.*, pm.name as payment_method_name, a.username as uploaded_by_username
+      FROM payment_qr_codes qr
+      JOIN payment_methods pm ON qr.payment_method_id = pm.id
+      LEFT JOIN admin_users a ON qr.uploaded_by_admin_id = a.id
+      ORDER BY qr.id DESC
+    `)
+    .all();
+
+  res.json({ methods, qrCodes });
+});
+
+adminRouter.post('/payment-methods', requireAdmin(), (req: AuthedRequest, res) => {
+  const { code, name, accountLabel, accountValue, channelType, instructions, minDeposit, maxDeposit } =
+    req.body ?? {};
+  if (typeof code !== 'string' || typeof name !== 'string' || typeof accountValue !== 'string') {
+    res.status(400).json({ error: 'Method code, name, and account/UID are required.' });
+    return;
+  }
+
+  try {
+    const insertRes = db
+      .prepare(`
+        INSERT INTO payment_methods (
+          code, name, account_label, account_value, channel_type, verification_status,
+          is_active, instructions, min_deposit, max_deposit, display_order
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING_VERIFICATION', 0, ?, ?, ?, 10)
+      `)
+      .run(
+        code.trim().toUpperCase(),
+        name.trim(),
+        typeof accountLabel === 'string' && accountLabel.trim() ? accountLabel.trim() : 'Account / UID',
+        accountValue.trim(),
+        typeof channelType === 'string' ? channelType : 'PERSONAL_UNVERIFIED',
+        typeof instructions === 'string' ? instructions.trim() : '',
+        Number(minDeposit) || 500,
+        Number(maxDeposit) || 50000
+      );
+
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'ADD_PAYMENT_METHOD',
+      'payment_methods',
+      Number(insertRes.lastInsertRowid),
+      { code: code.trim().toUpperCase(), accountValue: accountValue.trim() },
+      req.ip
+    );
+    res.status(201).json({ ok: true });
+  } catch {
+    res.status(409).json({ error: 'Payment method code already exists.' });
+  }
+});
+
+adminRouter.put('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, res) => {
+  const methodId = Number(req.params.id);
+  const { name, accountLabel, accountValue, channelType, instructions, isActive, minDeposit, maxDeposit } =
+    req.body ?? {};
+
+  const existing = db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(methodId) as
+    | {
+        id: number;
+        account_value: string;
+        verification_status: string;
+        channel_type: string;
+      }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Payment method not found.' });
+    return;
+  }
+
+  const nextAccountVal =
+    typeof accountValue === 'string' && accountValue.trim() ? accountValue.trim() : existing.account_value;
+  const accountChanged = nextAccountVal !== existing.account_value;
+
+  // If account number / UID changed, require re-verification before active commercial usage
+  const nextVerification = accountChanged ? 'PENDING_VERIFICATION' : existing.verification_status;
+  let nextActive = isActive ? 1 : 0;
+
+  if (nextActive === 1 && nextVerification !== 'VERIFIED') {
+    res.status(400).json({
+      error:
+        'You must verify ownership and payment-channel validity before activating this payment method.',
+    });
+    return;
+  }
+
+  if (accountChanged) nextActive = 0;
+
+  db.prepare(`
+    UPDATE payment_methods
+    SET name = COALESCE(?, name),
+        account_label = COALESCE(?, account_label),
+        account_value = ?,
+        channel_type = COALESCE(?, channel_type),
+        instructions = COALESCE(?, instructions),
+        verification_status = ?,
+        is_active = ?,
+        min_deposit = COALESCE(?, min_deposit),
+        max_deposit = COALESCE(?, max_deposit),
+        updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    typeof name === 'string' ? name.trim() : null,
+    typeof accountLabel === 'string' ? accountLabel.trim() : null,
+    nextAccountVal,
+    typeof channelType === 'string' ? channelType : null,
+    typeof instructions === 'string' ? instructions.trim() : null,
+    nextVerification,
+    nextActive,
+    Number.isFinite(Number(minDeposit)) ? Number(minDeposit) : null,
+    Number.isFinite(Number(maxDeposit)) ? Number(maxDeposit) : null,
+    methodId
+  );
+
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'UPDATE_PAYMENT_METHOD',
+    'payment_methods',
+    methodId,
+    { accountValue: nextAccountVal, isActive: Boolean(nextActive), accountChanged },
+    req.ip
+  );
+  res.json({ ok: true, accountChanged });
+});
+
+adminRouter.post('/payment-methods/:id/verify', requireAdmin(), (req: AuthedRequest, res) => {
+  const methodId = Number(req.params.id);
+  const { channelType, activateImmediately, ownershipConfirmed } = req.body ?? {};
+  if (ownershipConfirmed !== true) {
+    res.status(400).json({
+      error: 'Confirm channel ownership and commercial authorization before verifying this method.',
+    });
+    return;
+  }
+
+  db.prepare(`
+    UPDATE payment_methods
+    SET verification_status = 'VERIFIED',
+        channel_type = ?,
+        verified_by_admin_id = ?,
+        verified_at = datetime('now'),
+        is_active = ?,
+        updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    typeof channelType === 'string' ? channelType : 'COMMERCIAL_VERIFIED',
+    req.admin!.id,
+    activateImmediately ? 1 : 0,
+    methodId
+  );
+
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'VERIFY_PAYMENT_METHOD',
+    'payment_methods',
+    methodId,
+    { channelType, activateImmediately: Boolean(activateImmediately) },
+    req.ip
+  );
+  res.json({ ok: true });
+});
+
+adminRouter.delete('/payment-methods/:id', requireAdmin(), (req: AuthedRequest, res) => {
+  const methodId = Number(req.params.id);
+  const usedCount = (
+    db.prepare('SELECT COUNT(*) as c FROM deposit_requests WHERE payment_method_id = ?').get(methodId) as {
+      c: number;
+    }
+  ).c;
+  if (usedCount > 0) {
+    res.status(409).json({
+      error: 'Cannot delete a payment method that has historical deposit records. Disable it instead.',
+    });
+    return;
+  }
+  db.prepare('DELETE FROM payment_methods WHERE id = ?').run(methodId);
+  logAdminAudit(req.admin!.id, req.admin!.username, 'DELETE_PAYMENT_METHOD', 'payment_methods', methodId, {}, req.ip);
+  res.json({ ok: true });
+});
+
+adminRouter.post('/qr-codes', requireAdmin(), (req: AuthedRequest, res) => {
+  const { paymentMethodId, label, imageDataUrl } = req.body ?? {};
+  let validUrl = '';
+  try {
+    validUrl = validateImageDataUrl(imageDataUrl);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid QR image.' });
+    return;
+  }
+
+  const method = db.prepare('SELECT id, name FROM payment_methods WHERE id = ?').get(Number(paymentMethodId)) as
+    | { id: number; name: string }
+    | undefined;
+  if (!method) {
+    res.status(404).json({ error: 'Payment method not found.' });
+    return;
+  }
+
+  const mimeMatch = validUrl.match(/^data:(image\/[a-z]+);base64,/);
+  const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
+
+  const tx = db.transaction(() => {
+    // Deactivate previous QR codes for this method so replacement takes effect cleanly
+    db.prepare('UPDATE payment_qr_codes SET is_active = 0 WHERE payment_method_id = ?').run(method.id);
+    const ins = db
+      .prepare(`
+        INSERT INTO payment_qr_codes (payment_method_id, label, image_data_url, mime_type, uploaded_by_admin_id, is_active)
+        VALUES (?, ?, ?, ?, ?, 1)
+      `)
+      .run(
+        method.id,
+        typeof label === 'string' && label.trim() ? label.trim() : `${method.name} QR`,
+        validUrl,
+        mimeType,
+        req.admin!.id
+      );
+
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'UPLOAD_QR_CODE',
+      'payment_qr_codes',
+      Number(ins.lastInsertRowid),
+      { paymentMethodId: method.id, methodName: method.name },
+      req.ip
+    );
+  });
+  tx();
+
+  res.status(201).json({ ok: true });
+});
+
+adminRouter.delete('/qr-codes/:id', requireAdmin(), (req: AuthedRequest, res) => {
+  const qrId = Number(req.params.id);
+  db.prepare('DELETE FROM payment_qr_codes WHERE id = ?').run(qrId);
+  logAdminAudit(req.admin!.id, req.admin!.username, 'DELETE_QR_CODE', 'payment_qr_codes', qrId, {}, req.ip);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 6. MANUAL BALANCE MANAGEMENT (IMMUTABLE AUDIT LOG)
+// ---------------------------------------------------------------------------
+
+adminRouter.post('/balances/adjust', requireAdmin(), (req: AuthedRequest, res) => {
+  const { userId, walletType, newBalance, reason } = req.body ?? {};
+  const parsedUserId = Number(userId);
+  const parsedNewBalance = Number(newBalance);
+
+  if (walletType !== 'DEMO' && walletType !== 'REAL') {
+    res.status(400).json({ error: 'Wallet type must be DEMO or REAL.' });
+    return;
+  }
+  if (!Number.isFinite(parsedNewBalance) || parsedNewBalance < 0) {
+    res.status(400).json({ error: 'New balance must be a valid non-negative number.' });
+    return;
+  }
+  if (typeof reason !== 'string' || reason.trim().length < 3) {
+    res.status(400).json({ error: 'An adjustment reason is mandatory for audit compliance.' });
+    return;
+  }
+
+  const settings = getAllSettings();
+  if (walletType === 'REAL' && settings.real_money_enabled !== 'true') {
+    res.status(403).json({
+      error: 'Real wallet adjustments are blocked while real-money processing is disabled.',
+    });
+    return;
+  }
+
+  try {
+    let resultData: Record<string, unknown> = {};
+    const tx = db.transaction(() => {
+      const user = db.prepare('SELECT id, username FROM users WHERE id = ?').get(parsedUserId) as
+        | { id: number; username: string }
+        | undefined;
+      if (!user) throw new Error('USER_NOT_FOUND');
+
+      let prevBalance = 0;
+      if (walletType === 'DEMO') {
+        const acct = db
+          .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
+          .get(parsedUserId) as { balance: number } | undefined;
+        if (!acct) throw new Error('ACCOUNT_NOT_FOUND');
+        prevBalance = acct.balance;
+        db.prepare("UPDATE demo_accounts SET balance = ?, updated_at = datetime('now') WHERE user_id = ?").run(
+          Number(parsedNewBalance.toFixed(2)),
+          parsedUserId
+        );
+      } else {
+        const wallet = db
+          .prepare('SELECT balance, is_unlocked, compliance_approved FROM wallets WHERE user_id = ?')
+          .get(parsedUserId) as
+          | { balance: number; is_unlocked: number; compliance_approved: number }
+          | undefined;
+        if (!wallet || !wallet.is_unlocked || !wallet.compliance_approved) {
+          throw new Error('REAL_WALLET_INELIGIBLE');
+        }
+        prevBalance = wallet.balance;
+        db.prepare("UPDATE wallets SET balance = ?, updated_at = datetime('now') WHERE user_id = ?").run(
+          Number(parsedNewBalance.toFixed(2)),
+          parsedUserId
+        );
+      }
+
+      const adjustmentAmount = Number((parsedNewBalance - prevBalance).toFixed(2));
+      const cleanNewBalance = Number(parsedNewBalance.toFixed(2));
+
+      db.prepare(`
+        INSERT INTO balance_adjustments (
+          user_id, wallet_type, previous_balance, new_balance, adjustment_amount, reason, admin_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        parsedUserId,
+        walletType,
+        prevBalance,
+        cleanNewBalance,
+        adjustmentAmount,
+        reason.trim(),
+        req.admin!.id
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'BALANCE_UPDATED', 'Wallet Balance Updated', ?)
+      `).run(
+        parsedUserId,
+        `Your ${walletType} wallet balance was updated from ৳${prevBalance.toLocaleString('en-BD')} to ৳${cleanNewBalance.toLocaleString('en-BD')}. Reason: ${reason.trim()}`
+      );
+
+      logAdminAudit(
+        req.admin!.id,
+        req.admin!.username,
+        'MANUAL_BALANCE_ADJUSTMENT',
+        walletType === 'DEMO' ? 'demo_accounts' : 'wallets',
+        parsedUserId,
+        {
+          username: user.username,
+          walletType,
+          previousBalance: prevBalance,
+          newBalance: cleanNewBalance,
+          adjustmentAmount,
+          reason: reason.trim(),
+        },
+        req.ip
+      );
+
+      resultData = {
+        userId: parsedUserId,
+        username: user.username,
+        walletType,
+        previousBalance: prevBalance,
+        newBalance: cleanNewBalance,
+        adjustmentAmount,
+      };
+    });
+
+    tx();
+    res.json({ ok: true, adjustment: resultData });
+  } catch (err: unknown) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'USER_NOT_FOUND' || code === 'ACCOUNT_NOT_FOUND') {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (code === 'REAL_WALLET_INELIGIBLE') {
+      res.status(403).json({
+        error: 'Real wallet is ineligible for credit until KYC and compliance approval.',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to update balance.' });
+  }
+});
+
+adminRouter.get('/balances/history', requireAdmin(), (_req, res) => {
+  const rows = db
+    .prepare(`
+      SELECT ba.*, u.username, a.username as admin_username
+      FROM balance_adjustments ba
+      JOIN users u ON ba.user_id = u.id
+      JOIN admin_users a ON ba.admin_id = a.id
+      ORDER BY ba.id DESC LIMIT 100
+    `)
+    .all();
+  res.json({ adjustments: rows });
+});
+
+// ---------------------------------------------------------------------------
+// 7. WITHDRAWAL REQUESTS
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/withdrawals', requireAdmin(), (_req, res) => {
+  const rows = db
+    .prepare(`
+      SELECT w.*, u.username, u.email, a.username as reviewed_by_username
+      FROM withdrawal_requests w
+      JOIN users u ON w.user_id = u.id
+      LEFT JOIN admin_users a ON w.reviewed_by_admin_id = a.id
+      ORDER BY w.id DESC
+    `)
+    .all();
+  res.json({ withdrawals: rows });
+});
+
+adminRouter.post('/withdrawals/:id/approve', requireAdmin(), (req: AuthedRequest, res) => {
+  const wId = Number(req.params.id);
+  const { adminNotes } = req.body ?? {};
+  const settings = getAllSettings();
+
+  try {
+    const tx = db.transaction(() => {
+      const wr = db.prepare('SELECT * FROM withdrawal_requests WHERE id = ?').get(wId) as
+        | {
+            id: number;
+            user_id: number;
+            wallet_type: 'DEMO' | 'REAL';
+            amount: number;
+            status: string;
+            payment_method_name: string;
+          }
+        | undefined;
+      if (!wr) throw new Error('NOT_FOUND');
+      if (wr.status !== 'PENDING') throw new Error('ALREADY_PROCESSED');
+      if (wr.wallet_type === 'REAL' && settings.real_money_enabled !== 'true') {
+        throw new Error('REAL_DISABLED');
+      }
+
+      if (wr.wallet_type === 'DEMO') {
+        const acct = db
+          .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
+          .get(wr.user_id) as { balance: number };
+        if (acct.balance < wr.amount) throw new Error('INSUFFICIENT');
+        db.prepare("UPDATE demo_accounts SET balance = ROUND(balance - ?, 2), updated_at = datetime('now') WHERE user_id = ?").run(
+          wr.amount,
+          wr.user_id
+        );
+      } else {
+        const wallet = db
+          .prepare('SELECT balance FROM wallets WHERE user_id = ?')
+          .get(wr.user_id) as { balance: number };
+        if (wallet.balance < wr.amount) throw new Error('INSUFFICIENT');
+        db.prepare("UPDATE wallets SET balance = ROUND(balance - ?, 2), updated_at = datetime('now') WHERE user_id = ?").run(
+          wr.amount,
+          wr.user_id
+        );
+      }
+
+      db.prepare(`
+        UPDATE withdrawal_requests
+        SET status = 'APPROVED', admin_notes = ?, reviewed_by_admin_id = ?, reviewed_at = datetime('now')
+        WHERE id = ?
+      `).run(typeof adminNotes === 'string' ? adminNotes.trim() : '', req.admin!.id, wId);
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'WITHDRAWAL_APPROVED', 'Withdrawal Approved', ?)
+      `).run(wr.user_id, `Your ${wr.wallet_type} withdrawal of ৳${wr.amount.toLocaleString('en-BD')} via ${wr.payment_method_name} was approved.`);
+
+      logAdminAudit(req.admin!.id, req.admin!.username, 'APPROVE_WITHDRAWAL', 'withdrawal_requests', wId, { amount: wr.amount }, req.ip);
+    });
+    tx();
+    res.json({ ok: true });
+  } catch (err: unknown) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'INSUFFICIENT') {
+      res.status(400).json({ error: 'User balance is insufficient for this withdrawal.' });
+      return;
+    }
+    if (code === 'REAL_DISABLED') {
+      res.status(403).json({ error: 'Real-money processing is disabled.' });
+      return;
+    }
+    res.status(400).json({ error: 'Unable to approve withdrawal request.' });
+  }
+});
+
+adminRouter.post('/withdrawals/:id/reject', requireAdmin(), (req: AuthedRequest, res) => {
+  const wId = Number(req.params.id);
+  const { rejectionReason } = req.body ?? {};
+  if (typeof rejectionReason !== 'string' || rejectionReason.trim().length < 3) {
+    res.status(400).json({ error: 'Rejection reason is required.' });
+    return;
+  }
+  const wr = db.prepare('SELECT * FROM withdrawal_requests WHERE id = ?').get(wId) as
+    | { id: number; user_id: number; status: string; amount: number }
+    | undefined;
+  if (!wr || wr.status !== 'PENDING') {
+    res.status(404).json({ error: 'Pending withdrawal request not found.' });
+    return;
+  }
+
+  db.prepare(`
+    UPDATE withdrawal_requests
+    SET status = 'REJECTED', rejection_reason = ?, reviewed_by_admin_id = ?, reviewed_at = datetime('now')
+    WHERE id = ?
+  `).run(rejectionReason.trim(), req.admin!.id, wId);
+
+  db.prepare(`
+    INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+    VALUES ('USER', ?, 'WITHDRAWAL_REJECTED', 'Withdrawal Rejected', ?)
+  `).run(wr.user_id, `Your withdrawal of ৳${wr.amount.toLocaleString('en-BD')} was rejected: ${rejectionReason.trim()}`);
+
+  logAdminAudit(req.admin!.id, req.admin!.username, 'REJECT_WITHDRAWAL', 'withdrawal_requests', wId, { reason: rejectionReason.trim() }, req.ip);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 8. TRADING HISTORY, NOTIFICATIONS & AUDIT LOGS
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/trades', requireAdmin(), (_req, res) => {
+  const trades = db
+    .prepare(`
+      SELECT t.*, u.username
+      FROM demo_trades t
+      JOIN users u ON t.user_id = u.id
+      ORDER BY t.id DESC LIMIT 150
+    `)
+    .all();
+  res.json({ trades });
+});
+
+adminRouter.get('/notifications', requireAdmin(), (_req, res) => {
+  const notifications = db
+    .prepare(`
+      SELECT * FROM notifications
+      WHERE recipient_type = 'ADMIN'
+      ORDER BY id DESC LIMIT 100
+    `)
+    .all();
+  res.json({ notifications });
+});
+
+adminRouter.post('/notifications/read', requireAdmin(), (_req, res) => {
+  db.prepare("UPDATE notifications SET is_read = 1 WHERE recipient_type = 'ADMIN'").run();
+  res.json({ ok: true });
+});
+
+adminRouter.post('/notifications/broadcast', requireAdmin(), (req: AuthedRequest, res) => {
+  const { title, message, targetUserId } = req.body ?? {};
+  if (typeof title !== 'string' || !title.trim() || typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'Title and message are required.' });
+    return;
+  }
+
+  const tx = db.transaction(() => {
+    if (targetUserId) {
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'SYSTEM_BROADCAST', ?, ?)
+      `).run(Number(targetUserId), title.trim(), message.trim());
+    } else {
+      const users = db.prepare('SELECT id FROM users').all() as Array<{ id: number }>;
+      const ins = db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'SYSTEM_BROADCAST', ?, ?)
+      `);
+      for (const u of users) {
+        ins.run(u.id, title.trim(), message.trim());
+      }
+    }
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'SEND_NOTIFICATION',
+      'notifications',
+      targetUserId || 'ALL_USERS',
+      { title: title.trim() },
+      req.ip
+    );
+  });
+  tx();
+  res.json({ ok: true });
+});
+
+adminRouter.get('/audit-logs', requireAdmin(), (_req, res) => {
+  const logs = db.prepare('SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 200').all();
+  res.json({ logs });
+});
+
+// ---------------------------------------------------------------------------
+// 9. SETTINGS, LIMITS & ASSETS CONFIGURATION
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/settings', requireAdmin(), (_req, res) => {
+  const settings = getAllSettings();
+  const assets = db.prepare('SELECT * FROM assets ORDER BY id ASC').all();
+  res.json({ settings, assets });
+});
+
+adminRouter.put('/settings', requireAdmin(), (req: AuthedRequest, res) => {
+  const updates = req.body?.settings as Record<string, string> | undefined;
+  if (!updates || typeof updates !== 'object') {
+    res.status(400).json({ error: 'Settings payload is required.' });
+    return;
+  }
+
+  // Validate deposit & trade limits strictly
+  const merged = { ...getAllSettings(), ...updates };
+  const minDeposit = Number(merged.min_deposit);
+  const maxDeposit = Number(merged.max_deposit);
+  const minTrade = Number(merged.min_trade);
+  const maxTrade = Number(merged.max_trade);
+  const demoStart = Number(merged.demo_starting_balance);
+
+  if (!Number.isFinite(minDeposit) || !Number.isFinite(maxDeposit) || minDeposit < 10 || minDeposit >= maxDeposit) {
+    res.status(400).json({ error: 'Minimum deposit must be >= ৳10 and strictly less than Maximum deposit.' });
+    return;
+  }
+  if (!Number.isFinite(minTrade) || !Number.isFinite(maxTrade) || minTrade < 1 || minTrade >= maxTrade) {
+    res.status(400).json({ error: 'Minimum trade must be >= ৳1 and strictly less than Maximum trade.' });
+    return;
+  }
+  if (!Number.isFinite(demoStart) || demoStart < 0) {
+    res.status(400).json({ error: 'Demo starting balance must be a valid non-negative number.' });
+    return;
+  }
+
+  // Real-money safety gate: only allow enabling real_money_enabled / real_trading_enabled
+  // when all 6 compliance checklist flags are true
+  if (updates.real_money_enabled === 'true' || updates.real_trading_enabled === 'true') {
+    const requiredGates = [
+      'legal_approval_verified',
+      'business_accounts_verified',
+      'gateway_integrated',
+      'kyc_aml_enforced',
+      'ledger_audited',
+      'security_tested',
+    ];
+    for (const gate of requiredGates) {
+      if (merged[gate] !== 'true') {
+        res.status(403).json({
+          error:
+            'Real-money functions cannot be activated until all 6 legal, verified commercial payment, gateway, KYC/AML, ledger, and security gates are confirmed.',
+        });
+        return;
+      }
+    }
+  }
+
+  const allowedKeys = new Set([
+    'min_deposit',
+    'max_deposit',
+    'min_trade',
+    'max_trade',
+    'demo_starting_balance',
+    'real_money_enabled',
+    'real_trading_enabled',
+    'legal_approval_verified',
+    'business_accounts_verified',
+    'gateway_integrated',
+    'kyc_aml_enforced',
+    'ledger_audited',
+    'security_tested',
+    'platform_notice',
+  ]);
+
+  const tx = db.transaction(() => {
+    const stmt = db.prepare(`
+      INSERT INTO system_settings (key, value, updated_by_admin_id, updated_at)
+      VALUES (?, ?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        updated_by_admin_id = excluded.updated_by_admin_id,
+        updated_at = datetime('now')
+    `);
+    for (const [k, v] of Object.entries(updates)) {
+      if (allowedKeys.has(k)) {
+        stmt.run(k, String(v), req.admin!.id);
+      }
+    }
+    logAdminAudit(req.admin!.id, req.admin!.username, 'UPDATE_SETTINGS', 'system_settings', 'global', updates, req.ip);
+  });
+  tx();
+
+  res.json({ ok: true, settings: getAllSettings() });
+});
+
+adminRouter.put('/assets/:id', requireAdmin(), (req: AuthedRequest, res) => {
+  const assetId = Number(req.params.id);
+  const { payoutRate, isActive } = req.body ?? {};
+  const parsedPayout = Number(payoutRate);
+  if (!Number.isFinite(parsedPayout) || parsedPayout < 0.5 || parsedPayout > 0.98) {
+    res.status(400).json({ error: 'Payout rate must be between 0.50 (50%) and 0.98 (98%).' });
+    return;
+  }
+  db.prepare('UPDATE assets SET payout_rate = ?, is_active = ? WHERE id = ?').run(
+    parsedPayout,
+    isActive ? 1 : 0,
+    assetId
+  );
+  logAdminAudit(
+    req.admin!.id,
+    req.admin!.username,
+    'UPDATE_ASSET',
+    'assets',
+    assetId,
+    { payoutRate: parsedPayout, isActive: Boolean(isActive) },
+    req.ip
+  );
+  res.json({ ok: true });
+});

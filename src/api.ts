@@ -1,0 +1,394 @@
+// Tokens kept strictly in JS memory — never persisted to localStorage or sessionStorage
+let userToken: string | null = null;
+let adminToken: string | null = null;
+
+export function setUserToken(token: string | null) {
+  userToken = token;
+}
+
+export function getUserToken(): string | null {
+  return userToken;
+}
+
+export function setAdminToken(token: string | null) {
+  adminToken = token;
+}
+
+export function getAdminToken(): string | null {
+  return adminToken;
+}
+
+export function formatBDT(value: number, showDecimals = false): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  return (
+    '৳' +
+    safe.toLocaleString('en-BD', {
+      minimumFractionDigits: showDecimals ? 2 : 0,
+      maximumFractionDigits: 2,
+    })
+  );
+}
+
+export function formatPrice(price: number): string {
+  if (!Number.isFinite(price)) return '—';
+  return price > 100 ? price.toFixed(2) : price.toFixed(5);
+}
+
+async function request<T>(
+  url: string,
+  options: RequestInit = {},
+  tokenKind: 'user' | 'admin' | 'none' = 'none'
+): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has('Content-Type') && options.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (tokenKind === 'user' && userToken) {
+    headers.set('Authorization', `Bearer ${userToken}`);
+  } else if (tokenKind === 'admin' && adminToken) {
+    headers.set('Authorization', `Bearer ${adminToken}`);
+  }
+
+  const res = await fetch(url, { ...options, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`) as Error & {
+      status?: number;
+      requires2FA?: boolean;
+    };
+    err.status = res.status;
+    err.requires2FA = Boolean(data.requires2FA);
+    throw err;
+  }
+  return data as T;
+}
+
+export const api = {
+  public: {
+    getConfig: () => request<import('./types').PublicConfig>('/api/config/public'),
+    getCandles: (symbol: string) =>
+      request<{
+        asset: import('./types').Asset;
+        currentPrice: number;
+        candles: import('./types').Candle[];
+      }>(`/api/market/candles/${encodeURIComponent(symbol)}`),
+  },
+  user: {
+    register: (body: {
+      username: string;
+      email: string;
+      password: string;
+      fullName?: string;
+      phone?: string;
+    }) =>
+      request<{ token: string; userId: number; username: string }>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    login: (body: { identifier: string; password: string }) =>
+      request<{ token: string; userId: number; username: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    demoSession: () =>
+      request<{ token: string; userId: number; username: string }>('/api/auth/demo-session', {
+        method: 'POST',
+      }),
+    me: () => request<import('./types').UserSessionData>('/api/auth/me', {}, 'user'),
+    updateProfile: (body: {
+      fullName: string;
+      phone: string;
+      nidNumber: string;
+      address: string;
+      submitKyc?: boolean;
+    }) =>
+      request<{ ok: boolean }>(
+        '/api/user/profile',
+        { method: 'PUT', body: JSON.stringify(body) },
+        'user'
+      ),
+    getNotifications: () =>
+      request<{ notifications: import('./types').AppNotification[] }>(
+        '/api/user/notifications',
+        {},
+        'user'
+      ),
+    markNotificationRead: (id?: number) =>
+      request<{ ok: boolean }>(
+        '/api/user/notifications/read',
+        { method: 'POST', body: JSON.stringify({ id }) },
+        'user'
+      ),
+    openTrade: (body: {
+      symbol: string;
+      direction: 'UP' | 'DOWN';
+      amount: number;
+      durationSeconds: number;
+      walletType: 'DEMO' | 'REAL';
+    }) =>
+      request<{ trade: import('./types').TradePosition; balance: number }>(
+        '/api/trades/open',
+        { method: 'POST', body: JSON.stringify(body) },
+        'user'
+      ),
+    getTrades: () =>
+      request<{
+        serverTime: number;
+        openPositions: import('./types').TradePosition[];
+        closedPositions: import('./types').TradePosition[];
+        history: import('./types').TradingHistoryEntry[];
+      }>('/api/trades', {}, 'user'),
+    submitDeposit: (body: {
+      walletType: 'DEMO' | 'REAL';
+      paymentMethodId: number;
+      amount: number;
+      transactionId: string;
+      screenshotDataUrl?: string | null;
+    }) =>
+      request<{ depositId: number; status: string; message: string }>(
+        '/api/deposits',
+        { method: 'POST', body: JSON.stringify(body) },
+        'user'
+      ),
+    getDeposits: () =>
+      request<{ deposits: import('./types').DepositRequest[] }>('/api/deposits', {}, 'user'),
+    submitWithdrawal: (body: {
+      walletType: 'DEMO' | 'REAL';
+      paymentMethodId: number;
+      destinationAccount: string;
+      amount: number;
+    }) =>
+      request<{ ok: boolean; message: string }>(
+        '/api/withdrawals',
+        { method: 'POST', body: JSON.stringify(body) },
+        'user'
+      ),
+    getWithdrawals: () =>
+      request<{ withdrawals: import('./types').WithdrawalRequest[] }>('/api/withdrawals', {}, 'user'),
+  },
+  admin: {
+    authStatus: () =>
+      request<{ initialized: boolean; envPasswordConfigured: boolean }>('/api/admin/auth/status'),
+    bootstrapTotpPreview: (username: string) =>
+      request<{ secret: string; qrDataUrl: string }>('/api/admin/auth/bootstrap-totp-preview', {
+        method: 'POST',
+        body: JSON.stringify({ username }),
+      }),
+    bootstrap: (body: {
+      username: string;
+      email: string;
+      password: string;
+      totpSecret?: string;
+      totpCode?: string;
+    }) =>
+      request<{ token: string; admin: import('./types').AdminUserRecord }>(
+        '/api/admin/auth/bootstrap',
+        { method: 'POST', body: JSON.stringify(body) }
+      ),
+    login: (body: { identifier: string; password: string; totpCode?: string }) =>
+      request<{ token: string; admin: import('./types').AdminUserRecord }>('/api/admin/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    me: () => request<{ admin: import('./types').AdminUserRecord }>('/api/admin/auth/me', {}, 'admin'),
+    getDashboard: () =>
+      request<{
+        stats: import('./types').AdminDashboardStats;
+        recentDeposits: import('./types').DepositRequest[];
+        recentAudits: Array<Record<string, unknown>>;
+      }>('/api/admin/dashboard', {}, 'admin'),
+    getUsers: (q = '') =>
+      request<{ users: Array<Record<string, unknown>> }>(
+        `/api/admin/users?q=${encodeURIComponent(q)}`,
+        {},
+        'admin'
+      ),
+    updateUserStatus: (id: number, status: 'ACTIVE' | 'SUSPENDED') =>
+      request<{ ok: boolean }>(
+        `/api/admin/users/${id}/status`,
+        { method: 'PATCH', body: JSON.stringify({ status }) },
+        'admin'
+      ),
+    updateUserKyc: (id: number, kycStatus: string, unlockRealWallet: boolean) =>
+      request<{ ok: boolean }>(
+        `/api/admin/users/${id}/kyc`,
+        { method: 'PATCH', body: JSON.stringify({ kycStatus, unlockRealWallet }) },
+        'admin'
+      ),
+    getDeposits: (status = 'ALL') =>
+      request<{ deposits: import('./types').DepositRequest[] }>(
+        `/api/admin/deposits?status=${encodeURIComponent(status)}`,
+        {},
+        'admin'
+      ),
+    approveDeposit: (id: number, body: { adminNotes?: string; verifiedProviderRecord?: boolean }) =>
+      request<{ ok: boolean }>(
+        `/api/admin/deposits/${id}/approve`,
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    rejectDeposit: (id: number, body: { rejectionReason: string; adminNotes?: string }) =>
+      request<{ ok: boolean }>(
+        `/api/admin/deposits/${id}/reject`,
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    requestDepositInfo: (id: number, body: { infoRequestNote: string; adminNotes?: string }) =>
+      request<{ ok: boolean }>(
+        `/api/admin/deposits/${id}/request-info`,
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getPaymentMethods: () =>
+      request<{
+        methods: import('./types').PaymentMethod[];
+        qrCodes: Array<{
+          id: number;
+          payment_method_id: number;
+          payment_method_name: string;
+          label: string;
+          image_data_url: string;
+          is_active: number;
+          uploaded_by_username: string;
+          created_at: string;
+        }>;
+      }>('/api/admin/payment-methods', {}, 'admin'),
+    addPaymentMethod: (body: Record<string, unknown>) =>
+      request<{ ok: boolean }>(
+        '/api/admin/payment-methods',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    updatePaymentMethod: (id: number, body: Record<string, unknown>) =>
+      request<{ ok: boolean; accountChanged?: boolean }>(
+        `/api/admin/payment-methods/${id}`,
+        { method: 'PUT', body: JSON.stringify(body) },
+        'admin'
+      ),
+    verifyPaymentMethod: (
+      id: number,
+      body: { channelType: string; activateImmediately: boolean; ownershipConfirmed: boolean }
+    ) =>
+      request<{ ok: boolean }>(
+        `/api/admin/payment-methods/${id}/verify`,
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    deletePaymentMethod: (id: number) =>
+      request<{ ok: boolean }>(`/api/admin/payment-methods/${id}`, { method: 'DELETE' }, 'admin'),
+    uploadQrCode: (body: { paymentMethodId: number; label: string; imageDataUrl: string }) =>
+      request<{ ok: boolean }>(
+        '/api/admin/qr-codes',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    deleteQrCode: (id: number) =>
+      request<{ ok: boolean }>(`/api/admin/qr-codes/${id}`, { method: 'DELETE' }, 'admin'),
+    adjustBalance: (body: {
+      userId: number;
+      walletType: 'DEMO' | 'REAL';
+      newBalance: number;
+      reason: string;
+    }) =>
+      request<{ ok: boolean; adjustment: Record<string, unknown> }>(
+        '/api/admin/balances/adjust',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getBalanceHistory: () =>
+      request<{ adjustments: import('./types').BalanceAdjustment[] }>(
+        '/api/admin/balances/history',
+        {},
+        'admin'
+      ),
+    getWithdrawals: () =>
+      request<{ withdrawals: import('./types').WithdrawalRequest[] }>(
+        '/api/admin/withdrawals',
+        {},
+        'admin'
+      ),
+    approveWithdrawal: (id: number, adminNotes?: string) =>
+      request<{ ok: boolean }>(
+        `/api/admin/withdrawals/${id}/approve`,
+        { method: 'POST', body: JSON.stringify({ adminNotes }) },
+        'admin'
+      ),
+    rejectWithdrawal: (id: number, rejectionReason: string) =>
+      request<{ ok: boolean }>(
+        `/api/admin/withdrawals/${id}/reject`,
+        { method: 'POST', body: JSON.stringify({ rejectionReason }) },
+        'admin'
+      ),
+    getTrades: () =>
+      request<{ trades: import('./types').TradePosition[] }>('/api/admin/trades', {}, 'admin'),
+    getNotifications: () =>
+      request<{ notifications: import('./types').AppNotification[] }>(
+        '/api/admin/notifications',
+        {},
+        'admin'
+      ),
+    markNotificationsRead: () =>
+      request<{ ok: boolean }>('/api/admin/notifications/read', { method: 'POST' }, 'admin'),
+    broadcastNotification: (body: { title: string; message: string; targetUserId?: number }) =>
+      request<{ ok: boolean }>(
+        '/api/admin/notifications/broadcast',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getAuditLogs: () =>
+      request<{ logs: Array<Record<string, unknown>> }>('/api/admin/audit-logs', {}, 'admin'),
+    getSettings: () =>
+      request<{ settings: Record<string, string>; assets: import('./types').Asset[] }>(
+        '/api/admin/settings',
+        {},
+        'admin'
+      ),
+    updateSettings: (settings: Record<string, string>) =>
+      request<{ ok: boolean; settings: Record<string, string> }>(
+        '/api/admin/settings',
+        { method: 'PUT', body: JSON.stringify({ settings }) },
+        'admin'
+      ),
+    updateAsset: (id: number, payoutRate: number, isActive: boolean) =>
+      request<{ ok: boolean }>(
+        `/api/admin/assets/${id}`,
+        { method: 'PUT', body: JSON.stringify({ payoutRate, isActive }) },
+        'admin'
+      ),
+    setupTotp: () =>
+      request<{ secret: string; qrDataUrl: string }>(
+        '/api/admin/security/totp/setup',
+        { method: 'POST' },
+        'admin'
+      ),
+    verifyTotp: (code: string) =>
+      request<{ ok: boolean }>(
+        '/api/admin/security/totp/verify',
+        { method: 'POST', body: JSON.stringify({ code }) },
+        'admin'
+      ),
+    changePassword: (currentPassword: string, newPassword: string) =>
+      request<{ ok: boolean }>(
+        '/api/admin/security/password',
+        { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
+        'admin'
+      ),
+    getAdmins: () =>
+      request<{
+        admins: import('./types').AdminUserRecord[];
+        roles: Array<{ id: number; name: string; description: string }>;
+      }>('/api/admin/security/admins', {}, 'admin'),
+    createAdmin: (body: { username: string; email: string; password: string; roleId: number }) =>
+      request<{ ok: boolean }>(
+        '/api/admin/security/admins',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    toggleAdmin: (id: number) =>
+      request<{ ok: boolean }>(
+        `/api/admin/security/admins/${id}/toggle`,
+        { method: 'PATCH' },
+        'admin'
+      ),
+  },
+};

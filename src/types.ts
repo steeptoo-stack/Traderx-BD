@@ -1,0 +1,231 @@
+export interface PlatformLimits {
+  minDeposit: number;
+  maxDeposit: number;
+  minTrade: number;
+  maxTrade: number;
+  demoStartingBalance: number;
+}
+
+export interface PlatformCompliance {
+  realMoneyEnabled: boolean;
+  realTradingEnabled: boolean;
+  platformNotice: string;
+}
+
+export interface PaymentMethod {
+  id: number;
+  code: string;
+  name: string;
+  account_label: string;
+  account_value: string;
+  channel_type: string;
+  verification_status: 'PENDING_VERIFICATION' | 'VERIFIED';
+  verified_by_username?: string | null;
+  verified_at?: string | null;
+  is_active: number;
+  instructions: string;
+  min_deposit: number;
+  max_deposit: number;
+  display_order: number;
+  qr_image_data_url?: string | null;
+  updated_at?: string;
+}
+
+export interface Asset {
+  id: number;
+  symbol: string;
+  name: string;
+  category: string;
+  payout_rate: number;
+  base_price: number;
+  is_active?: number;
+}
+
+export interface Candle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface PublicConfig {
+  limits: PlatformLimits;
+  compliance: PlatformCompliance;
+  paymentMethods: PaymentMethod[];
+  assets: Asset[];
+  livePrices: Record<string, number>;
+}
+
+export interface UserProfile {
+  id: number;
+  user_id: number;
+  full_name: string;
+  phone: string;
+  country: string;
+  nid_number: string;
+  address: string;
+  updated_at: string;
+}
+
+export interface DemoAccount {
+  id: number;
+  user_id: number;
+  currency: string;
+  balance: number;
+  total_deposited: number;
+  total_pnl: number;
+  updated_at: string;
+}
+
+export interface RealWallet {
+  id: number;
+  user_id: number;
+  currency: string;
+  balance: number;
+  locked_balance: number;
+  is_unlocked: number;
+  compliance_approved: number;
+  updated_at: string;
+}
+
+export interface BalanceAdjustment {
+  id: number;
+  user_id: number;
+  username?: string;
+  admin_username?: string;
+  wallet_type: 'DEMO' | 'REAL';
+  previous_balance: number;
+  new_balance: number;
+  adjustment_amount: number;
+  reason: string;
+  created_at: string;
+}
+
+export interface UserSessionData {
+  user: {
+    id: number;
+    username: string;
+    email: string;
+    status: string;
+    kyc_status: string;
+  };
+  profile: UserProfile;
+  demoAccount: DemoAccount;
+  realWallet: RealWallet;
+  balanceAdjustments: BalanceAdjustment[];
+}
+
+export interface TradePosition {
+  id: number;
+  user_id: number;
+  username?: string;
+  asset_id: number;
+  asset_symbol: string;
+  direction: 'UP' | 'DOWN';
+  amount: number;
+  payout_rate: number;
+  potential_payout: number;
+  entry_price: number;
+  exit_price: number | null;
+  duration_seconds: number;
+  status: 'OPEN' | 'WON' | 'LOST' | 'REFUNDED';
+  profit_loss: number;
+  opened_at: number;
+  expires_at: number;
+  settled_at: number | null;
+}
+
+export interface TradingHistoryEntry {
+  id: number;
+  user_id: number;
+  wallet_type: 'DEMO' | 'REAL';
+  trade_ref_id: number;
+  asset_symbol: string;
+  direction: 'UP' | 'DOWN';
+  amount: number;
+  entry_price: number;
+  exit_price: number;
+  outcome: 'WON' | 'LOST' | 'REFUNDED';
+  profit_loss: number;
+  balance_after: number;
+  closed_at: string;
+}
+
+export interface DepositRequest {
+  id: number;
+  user_id: number;
+  username?: string;
+  email?: string;
+  wallet_type: 'DEMO' | 'REAL';
+  payment_method_id: number;
+  payment_method_name: string;
+  amount: number;
+  transaction_id: string;
+  screenshot_data_url?: string | null;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'INFO_REQUESTED';
+  admin_notes?: string;
+  rejection_reason?: string;
+  info_request_note?: string;
+  reviewed_by_username?: string | null;
+  created_at: string;
+  reviewed_at?: string | null;
+}
+
+export interface WithdrawalRequest {
+  id: number;
+  user_id: number;
+  username?: string;
+  email?: string;
+  wallet_type: 'DEMO' | 'REAL';
+  payment_method_id: number;
+  payment_method_name: string;
+  destination_account: string;
+  amount: number;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  admin_notes?: string;
+  rejection_reason?: string;
+  reviewed_by_username?: string | null;
+  created_at: string;
+  reviewed_at?: string | null;
+}
+
+export interface AppNotification {
+  id: number;
+  recipient_type: 'USER' | 'ADMIN';
+  recipient_id: number;
+  category: string;
+  title: string;
+  message: string;
+  is_read: number;
+  created_at: string;
+}
+
+export interface AdminUserRecord {
+  id: number;
+  username: string;
+  email: string;
+  roleName: string;
+  totpEnabled?: boolean;
+  totp_enabled?: number;
+  permissions?: string[];
+  is_active?: number;
+  role_name?: string;
+  role_description?: string;
+  failed_attempts?: number;
+  last_login_at?: string;
+  created_at?: string;
+}
+
+export interface AdminDashboardStats {
+  totalUsers: number;
+  activeUsers: number;
+  pendingDeposits: number;
+  approvedDeposits: number;
+  rejectedDeposits: number;
+  totalVerifiedDeposits: number;
+  totalDemoDeposits: number;
+  totalDemoBalances: number;
+  totalDemoVolume: number;
+}
