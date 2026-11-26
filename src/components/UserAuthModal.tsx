@@ -5,7 +5,7 @@ import { api, setUserToken } from '../api';
 interface UserAuthModalProps {
   open: boolean;
   onClose: () => void;
-  onAuthenticated: () => void;
+  onAuthenticated: () => Promise<void> | void;
 }
 
 export const UserAuthModal: React.FC<UserAuthModalProps> = ({
@@ -31,7 +31,7 @@ export const UserAuthModal: React.FC<UserAuthModalProps> = ({
     try {
       const res = await api.user.demoSession();
       setUserToken(res.token);
-      onAuthenticated();
+      await onAuthenticated();
       onClose();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to start demo session.');
@@ -47,7 +47,7 @@ export const UserAuthModal: React.FC<UserAuthModalProps> = ({
     try {
       const res = await api.user.login({ identifier, password });
       setUserToken(res.token);
-      onAuthenticated();
+      await onAuthenticated();
       onClose();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Sign in failed.');
@@ -69,7 +69,7 @@ export const UserAuthModal: React.FC<UserAuthModalProps> = ({
         phone,
       });
       setUserToken(res.token);
-      onAuthenticated();
+      await onAuthenticated();
       onClose();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Award, HelpCircle, Home, MessageSquare, User } from 'lucide-react';
-import { api, getUserToken, setUserToken } from './api';
+import { api, getUserToken, getWebSocketUrl, setUserToken } from './api';
 import {
   aggregateCandlesByInterval,
   DEFAULT_CANDLE_TIMEFRAME,
@@ -61,6 +61,9 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const latestSelectionRef = useRef({ symbol: selectedSymbol, timeframe: selectedTimeframe });
+  latestSelectionRef.current = { symbol: selectedSymbol, timeframe: selectedTimeframe };
 
   const navigateTab = useCallback((tab: AppTab) => {
     setActiveTab(tab);
@@ -198,10 +201,23 @@ export default function App() {
     }
   }, [selectedSymbol, selectedTimeframe, fetchCandlesForSymbol]);
 
-  // Real-time WebSocket stream for live prices, multi-timeframe candlesticks, server clock, and trade settlements
+  // Real-time WebSocket stream with automatic HTTP polling fallback if WS is unavailable
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    let wsOpen = false;
+    let disposed = false;
+    const ws = new WebSocket(getWebSocketUrl());
+
+    ws.onopen = () => {
+      wsOpen = true;
+    };
+
+    ws.onclose = () => {
+      wsOpen = false;
+    };
+
+    ws.onerror = () => {
+      wsOpen = false;
+    };
 
     ws.onmessage = (event) => {
       try {
@@ -288,10 +304,19 @@ export default function App() {
       }
     };
 
+    const fallbackPollId = setInterval(() => {
+      const { symbol, timeframe } = latestSelectionRef.current;
+      if (!wsOpen && !disposed && symbol) {
+        fetchCandlesForSymbol(symbol, timeframe);
+      }
+    }, 5000);
+
     return () => {
+      disposed = true;
+      clearInterval(fallbackPollId);
       ws.close();
     };
-  }, [fetchUserSession]);
+  }, [fetchUserSession, fetchCandlesForSymbol]);
 
   const unreadNotifs = notifications.filter((n) => !n.is_read).length;
 

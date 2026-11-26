@@ -34,6 +34,26 @@ export function formatPrice(price: number): string {
   return price > 100 ? price.toFixed(2) : price.toFixed(5);
 }
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
+export function getWebSocketUrl(): string {
+  if (API_BASE) {
+    try {
+      const parsed = new URL(API_BASE);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${parsed.host}/ws`;
+    } catch {
+      // fall back to window.location
+    }
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
+}
+
 async function request<T>(
   url: string,
   options: RequestInit = {},
@@ -49,7 +69,7 @@ async function request<T>(
     headers.set('Authorization', `Bearer ${adminToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(apiUrl(url), { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`) as Error & {

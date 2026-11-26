@@ -3,27 +3,11 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer } from 'ws';
-import { initDatabase } from './src/server/db.ts';
+import { createApiApp } from './src/server/app.ts';
 import { marketEngine } from './src/server/market.ts';
-import { publicAndUserRouter } from './src/server/routes/publicAndUserRoutes.ts';
-import { adminRouter } from './src/server/routes/adminRoutes.ts';
 
 async function startServer() {
-  initDatabase();
-
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '5mb' }));
-
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'TRADERX BD' });
-  });
-
-  app.use('/api', publicAndUserRouter);
-  app.use('/api/admin', adminRouter);
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
-  });
+  const app = createApiApp();
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
