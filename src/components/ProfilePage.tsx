@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Camera, Check, Copy, Lock, LogOut, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Camera, Check, Copy, Lock, LogOut, ShieldCheck, Trash2 } from 'lucide-react';
 import { api, formatBDT } from '../api';
 import type {
+  DeletionEligibilityResponse,
   DepositRequest,
   PlatformCompliance,
   UserSessionData,
@@ -53,6 +54,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [savingPw, setSavingPw] = useState(false);
 
   const [copiedUid, setCopiedUid] = useState(false);
+
+  const [showDeletePanel, setShowDeletePanel] = useState(false);
+  const [deleteEligibility, setDeleteEligibility] = useState<DeletionEligibilityResponse | null>(null);
+  const [loadingEligibility, setLoadingEligibility] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteAck, setDeleteAck] = useState(false);
+  const [deleteText, setDeleteText] = useState('');
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
 
   useEffect(() => {
     if (userSession?.profile) {
@@ -185,6 +195,65 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       setPwErr(err instanceof Error ? err.message : 'Unable to update password.');
     } finally {
       setSavingPw(false);
+    }
+  };
+
+  const handleOpenDeletePanel = async () => {
+    setDeleteErr(null);
+    setDeletePassword('');
+    setDeleteAck(false);
+    setDeleteText('');
+    setShowDeletePanel(true);
+    setLoadingEligibility(true);
+    try {
+      const eligibility = await api.user.getDeletionEligibility();
+      setDeleteEligibility(eligibility);
+    } catch (err: unknown) {
+      setDeleteErr(
+        err instanceof Error ? err.message : 'Unable to check pending financial operations right now.'
+      );
+    } finally {
+      setLoadingEligibility(false);
+    }
+  };
+
+  const handleConfirmDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteErr(null);
+
+    if (!deletePassword) {
+      setDeleteErr('Please enter your current password.');
+      return;
+    }
+    if (!deleteAck) {
+      setDeleteErr('Please check the confirmation box acknowledging permanent account deletion.');
+      return;
+    }
+    if (deleteText.trim() !== 'DELETE') {
+      setDeleteErr('Please type DELETE in uppercase to confirm.');
+      return;
+    }
+
+    setDeletingAccount(true);
+    try {
+      await api.user.deleteAccount({
+        currentPassword: deletePassword,
+        confirmationText: deleteText.trim(),
+        acknowledged: deleteAck,
+      });
+      onLogout();
+    } catch (err: unknown) {
+      setDeleteErr(
+        err instanceof Error ? err.message : 'Unable to delete account. Please verify your details.'
+      );
+      try {
+        const refreshed = await api.user.getDeletionEligibility();
+        setDeleteEligibility(refreshed);
+      } catch {
+        // ignore refresh error
+      }
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -788,6 +857,182 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             </table>
           )}
         </div>
+      </div>
+
+      {/* Danger Zone: Permanent Account Deletion */}
+      <div className="bg-rose-950/15 border border-rose-900/60 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-2 text-rose-400 text-xs font-semibold uppercase tracking-wider">
+              <AlertTriangle className="w-4 h-4" />
+              <span>Danger Zone</span>
+            </div>
+            <h2 className="text-base font-display font-bold text-slate-100">Delete Account</h2>
+            <p className="text-xs text-slate-400 max-w-2xl">
+              Permanently deactivate your TRADERX BD account. Once deleted, all active sessions end immediately,
+              your account cannot be restored, and your email address ({userSession.user.email}) is permanently
+              blocked from future registration while historical financial records are retained for compliance.
+            </p>
+          </div>
+
+          {userSession.user.is_demo_sandbox === 1 ? (
+            <span className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400 shrink-0">
+              Unavailable for Demo Sandbox
+            </span>
+          ) : !showDeletePanel ? (
+            <button
+              type="button"
+              onClick={handleOpenDeletePanel}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/50 text-rose-300 text-xs font-semibold transition-colors shrink-0 cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Delete Account</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setShowDeletePanel(false);
+                setDeleteErr(null);
+              }}
+              className="px-4 py-2 min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors shrink-0 cursor-pointer"
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+
+        {showDeletePanel && userSession.user.is_demo_sandbox !== 1 && (
+          <form
+            onSubmit={handleConfirmDeleteAccount}
+            className="bg-[#0A0E17] border border-rose-900/70 rounded-xl p-4 sm:p-5 space-y-4"
+          >
+            <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-800/60 space-y-1.5 text-xs text-rose-200">
+              <div className="font-semibold flex items-center gap-2 text-rose-300">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Serious Warning: Permanent &amp; Irreversible Action</span>
+              </div>
+              <ul className="list-disc pl-5 space-y-1 text-rose-200/90">
+                <li>Your TRADERX BD account will be permanently deleted and cannot be recovered.</li>
+                <li>
+                  Your email address (<span className="font-mono">{userSession.user.email}</span>) will be
+                  permanently blocked from creating a new account or registering again.
+                </li>
+                <li>
+                  Existing deposit, withdrawal, wallet ledger, and trade records are preserved in accordance with
+                  financial audit retention rules.
+                </li>
+              </ul>
+            </div>
+
+            {loadingEligibility ? (
+              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-400">
+                Checking pending deposits, withdrawals, open trades, and Real Wallet balance...
+              </div>
+            ) : deleteEligibility ? (
+              deleteEligibility.eligible ? (
+                <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300">
+                  Pre-deletion financial safety check passed: no pending deposits, pending withdrawals, open trades,
+                  or remaining Real Wallet funds were found.
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-700/60 space-y-1.5 text-xs text-amber-200">
+                  <div className="font-semibold text-amber-300">
+                    Unresolved Financial Operations Must Be Completed First
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1">
+                    {deleteEligibility.blockers.map((blocker, idx) => (
+                      <li key={idx}>{blocker}</li>
+                    ))}
+                  </ul>
+                </div>
+              )
+            ) : null}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label
+                  htmlFor="delete-account-password"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Current Password
+                </label>
+                <input
+                  id="delete-account-password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Enter your current password"
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  required
+                  className="w-full min-h-[42px] bg-[#111827] border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-rose-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="delete-account-confirm-text"
+                  className="block text-xs font-medium text-slate-300 mb-1"
+                >
+                  Type <span className="font-mono font-bold text-rose-400">DELETE</span> to Confirm
+                </label>
+                <input
+                  id="delete-account-confirm-text"
+                  type="text"
+                  placeholder="Type DELETE"
+                  value={deleteText}
+                  onChange={(e) => setDeleteText(e.target.value)}
+                  required
+                  className="w-full min-h-[42px] bg-[#111827] border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 outline-none focus:border-rose-500"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={deleteAck}
+                onChange={(e) => setDeleteAck(e.target.checked)}
+                className="mt-0.5 rounded border-slate-600 bg-[#111827] text-rose-600 focus:ring-rose-500"
+              />
+              <span>
+                I understand that account deletion is permanent, my account cannot be recovered, and my email address
+                will be permanently blocked from future registration.
+              </span>
+            </label>
+
+            {deleteErr && (
+              <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-800/70 text-xs text-rose-200">
+                {deleteErr}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeletePanel(false);
+                  setDeleteErr(null);
+                }}
+                className="px-4 py-2.5 min-h-[42px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+              >
+                Keep Account
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deletingAccount ||
+                  loadingEligibility ||
+                  Boolean(deleteEligibility && !deleteEligibility.eligible)
+                }
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{deletingAccount ? 'Deleting Account...' : 'Permanently Delete Account'}</span>
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );

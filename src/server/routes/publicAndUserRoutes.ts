@@ -13,6 +13,7 @@ import {
   checkAuthRateLimit,
   formatAccountBlockedMessage,
   hashResetToken,
+  logAdminAudit,
   requireUser,
   signToken,
 } from '../auth.ts';
@@ -133,6 +134,9 @@ publicAndUserRouter.get('/market/candles/:symbol', (req, res) => {
 // USER AUTHENTICATION
 // ---------------------------------------------------------------------------
 
+const BLOCKED_DELETED_EMAIL_MSG =
+  'This email address has been permanently blocked due to account deletion. Please use a different email address.';
+
 publicAndUserRouter.post('/auth/register', (req, res) => {
   const { username, email, password, fullName, phone } = req.body ?? {};
   if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username.trim())) {
@@ -150,10 +154,23 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
 
   const cleanUsername = username.trim().toLowerCase();
   const cleanEmail = email.trim().toLowerCase();
+
+  const blockedEmail = db
+    .prepare('SELECT id FROM deleted_email_blocklist WHERE normalized_email = ?')
+    .get(cleanEmail) as { id: number } | undefined;
+  if (blockedEmail) {
+    res.status(403).json({ error: BLOCKED_DELETED_EMAIL_MSG });
+    return;
+  }
+
   const existing = db
-    .prepare('SELECT id FROM users WHERE lower(username) = ? OR lower(email) = ?')
-    .get(cleanUsername, cleanEmail);
+    .prepare('SELECT id, email, is_deleted FROM users WHERE lower(username) = ? OR lower(email) = ?')
+    .get(cleanUsername, cleanEmail) as { id: number; email: string; is_deleted: number } | undefined;
   if (existing) {
+    if (existing.is_deleted === 1 && existing.email.trim().toLowerCase() === cleanEmail) {
+      res.status(403).json({ error: BLOCKED_DELETED_EMAIL_MSG });
+      return;
+    }
     res.status(409).json({ error: 'Username or email is already registered.' });
     return;
   }
@@ -163,6 +180,13 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
 
   let userId = 0;
   const tx = db.transaction(() => {
+    const blockedInsideTx = db
+      .prepare('SELECT id FROM deleted_email_blocklist WHERE normalized_email = ?')
+      .get(cleanEmail);
+    if (blockedInsideTx) {
+      throw new Error('EMAIL_PERMANENTLY_BLOCKED');
+    }
+
     const uRes = db
       .prepare('INSERT INTO users (username, email, password_hash, last_login_at) VALUES (?, ?, ?, datetime(\'now\'))')
       .run(cleanUsername, cleanEmail, pwHash);
@@ -193,7 +217,15 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
   try {
     tx();
   } catch (err: unknown) {
-    if (err instanceof Error && err.message.includes('UNIQUE')) {
+    const errMsg = err instanceof Error ? err.message : '';
+    if (
+      errMsg === 'EMAIL_PERMANENTLY_BLOCKED' ||
+      errMsg.includes('permanently blocked due to account deletion')
+    ) {
+      res.status(403).json({ error: BLOCKED_DELETED_EMAIL_MSG });
+      return;
+    }
+    if (errMsg.includes('UNIQUE')) {
       res.status(409).json({ error: 'Username or email is already registered.' });
       return;
     }
@@ -222,7 +254,7 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
   const user = db
     .prepare(
       `SELECT id, username, email, password_hash, status, status_reason, is_permanently_restricted,
-              is_demo_sandbox, token_version
+              is_demo_sandbox, is_deleted, token_version
        FROM users WHERE lower(username) = ? OR lower(email) = ?`
     )
     .get(cleanId, cleanId) as
@@ -235,12 +267,19 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
         status_reason: string;
         is_permanently_restricted: number;
         is_demo_sandbox: number;
+        is_deleted: number;
         token_version: number;
       }
     | undefined;
 
   if (!user || user.is_demo_sandbox === 1 || !verifyPasswordSync(password, user.password_hash)) {
     res.status(401).json({ error: 'Invalid credentials.' });
+    return;
+  }
+  if (user.is_deleted === 1) {
+    res.status(403).json({
+      error: 'This account has been permanently deleted and can no longer be accessed.',
+    });
     return;
   }
   const normalizedStatus = String(user.status || '').trim().toUpperCase();
@@ -366,13 +405,13 @@ publicAndUserRouter.post('/auth/forgot-password', async (req, res) => {
   const cleanEmail = email.trim().toLowerCase();
   const user = db
     .prepare(
-      'SELECT id, email, status, is_demo_sandbox FROM users WHERE lower(email) = ?'
+      'SELECT id, email, status, is_demo_sandbox, is_deleted FROM users WHERE lower(email) = ?'
     )
     .get(cleanEmail) as
-    | { id: number; email: string; status: string; is_demo_sandbox: number }
+    | { id: number; email: string; status: string; is_demo_sandbox: number; is_deleted: number }
     | undefined;
 
-  if (!user || user.is_demo_sandbox === 1 || user.status !== 'ACTIVE') {
+  if (!user || user.is_demo_sandbox === 1 || user.is_deleted === 1 || user.status !== 'ACTIVE') {
     res.json({ ok: true, message: GENERIC_FORGOT_PASSWORD_MSG });
     return;
   }
@@ -448,7 +487,7 @@ publicAndUserRouter.post('/auth/validate-reset-token', (req, res) => {
   const nowSec = Math.floor(Date.now() / 1000);
   const row = db
     .prepare(
-      `SELECT prt.id, prt.expires_at, prt.used_at, prt.invalidated_at, u.status, u.is_demo_sandbox
+      `SELECT prt.id, prt.expires_at, prt.used_at, prt.invalidated_at, u.status, u.is_demo_sandbox, u.is_deleted
        FROM password_reset_tokens prt
        JOIN users u ON u.id = prt.user_id
        WHERE prt.token_hash = ?`
@@ -461,6 +500,7 @@ publicAndUserRouter.post('/auth/validate-reset-token', (req, res) => {
         invalidated_at: number | null;
         status: string;
         is_demo_sandbox: number;
+        is_deleted: number;
       }
     | undefined;
 
@@ -470,7 +510,8 @@ publicAndUserRouter.post('/auth/validate-reset-token', (req, res) => {
     row.invalidated_at !== null ||
     row.expires_at <= nowSec ||
     row.status !== 'ACTIVE' ||
-    row.is_demo_sandbox === 1
+    row.is_demo_sandbox === 1 ||
+    row.is_deleted === 1
   ) {
     res.status(400).json({
       valid: false,
@@ -523,7 +564,7 @@ publicAndUserRouter.post('/auth/reset-password', (req, res) => {
       const row = db
         .prepare(
           `SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, prt.invalidated_at,
-                  u.status, u.is_demo_sandbox
+                  u.status, u.is_demo_sandbox, u.is_deleted
            FROM password_reset_tokens prt
            JOIN users u ON u.id = prt.user_id
            WHERE prt.token_hash = ?`
@@ -537,6 +578,7 @@ publicAndUserRouter.post('/auth/reset-password', (req, res) => {
             invalidated_at: number | null;
             status: string;
             is_demo_sandbox: number;
+            is_deleted: number;
           }
         | undefined;
 
@@ -546,7 +588,8 @@ publicAndUserRouter.post('/auth/reset-password', (req, res) => {
         row.invalidated_at !== null ||
         row.expires_at <= nowSec ||
         row.status !== 'ACTIVE' ||
-        row.is_demo_sandbox === 1
+        row.is_demo_sandbox === 1 ||
+        row.is_deleted === 1
       ) {
         throw new Error('INVALID_OR_EXPIRED_TOKEN');
       }
@@ -745,6 +788,244 @@ publicAndUserRouter.post('/user/change-password', requireUser, (req: AuthedReque
   `).run(userId);
 
   res.json({ ok: true, message: 'Password updated successfully.' });
+});
+
+function evaluateDeletionEligibility(userId: number, isDemoSandbox: number) {
+  const pendingDeposits = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE user_id = ? AND status IN ('PENDING', 'INFO_REQUESTED')")
+      .get(userId) as { c: number }
+  ).c;
+
+  const pendingWithdrawals = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM withdrawal_requests WHERE user_id = ? AND status IN ('PENDING', 'APPROVED')")
+      .get(userId) as { c: number }
+  ).c;
+
+  const openDemoTrades = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM demo_trades WHERE user_id = ? AND status = 'OPEN'")
+      .get(userId) as { c: number }
+  ).c;
+
+  const openRealOrders = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM real_orders WHERE user_id = ? AND status = 'OPEN'")
+      .get(userId) as { c: number }
+  ).c;
+
+  const wallet = db
+    .prepare('SELECT balance, locked_balance FROM wallets WHERE user_id = ?')
+    .get(userId) as { balance: number; locked_balance: number } | undefined;
+
+  const demoAccount = db
+    .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
+    .get(userId) as { balance: number } | undefined;
+
+  const realBalance = Number((wallet?.balance || 0).toFixed(2));
+  const realReserved = Number((wallet?.locked_balance || 0).toFixed(2));
+  const demoBalance = Number((demoAccount?.balance || 0).toFixed(2));
+  const openTrades = openDemoTrades + openRealOrders;
+
+  const blockers: string[] = [];
+  if (isDemoSandbox === 1) {
+    blockers.push('The shared demo sandbox account (trader123) cannot be deleted.');
+  }
+  if (pendingDeposits > 0) {
+    blockers.push(
+      `You have ${pendingDeposits} pending deposit request(s). Please wait until all deposit reviews are completed before deleting your account.`
+    );
+  }
+  if (pendingWithdrawals > 0) {
+    blockers.push(
+      `You have ${pendingWithdrawals} pending/approved withdrawal request(s). Please wait until all withdrawals are settled before deleting your account.`
+    );
+  }
+  if (openTrades > 0) {
+    blockers.push(
+      `You have ${openTrades} unsettled open trade(s). Please wait for all active trades to settle before deleting your account.`
+    );
+  }
+  if (realBalance > 0 || realReserved > 0) {
+    blockers.push(
+      `Your Real Wallet still has ৳${realBalance.toLocaleString('en-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (including ৳${realReserved.toLocaleString('en-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} reserved). Withdraw or settle your remaining Real Wallet balance before deleting your account.`
+    );
+  }
+
+  return {
+    eligible: blockers.length === 0,
+    blockers,
+    summary: {
+      pendingDeposits,
+      pendingWithdrawals,
+      openTrades,
+      realBalance,
+      realReserved,
+      demoBalance,
+    },
+  };
+}
+
+publicAndUserRouter.get('/user/deletion-eligibility', requireUser, (req: AuthedRequest, res) => {
+  marketEngine.settleDueTrades(Math.floor(Date.now() / 1000));
+  const eligibility = evaluateDeletionEligibility(req.user!.id, req.user!.is_demo_sandbox);
+  res.json(eligibility);
+});
+
+publicAndUserRouter.post('/user/delete-account', requireUser, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  if (req.user!.is_demo_sandbox === 1) {
+    res.status(403).json({
+      error: 'The shared demo sandbox account cannot be deleted.',
+    });
+    return;
+  }
+
+  const { currentPassword, confirmationText, acknowledged } = req.body ?? {};
+  if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+    res.status(400).json({ error: 'Your current password is required to delete your account.' });
+    return;
+  }
+  if (acknowledged !== true) {
+    res.status(400).json({ error: 'You must confirm the permanent deletion acknowledgment checkbox.' });
+    return;
+  }
+  if (typeof confirmationText !== 'string' || confirmationText.trim() !== 'DELETE') {
+    res.status(400).json({ error: 'You must type DELETE in uppercase to confirm permanent account deletion.' });
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  marketEngine.settleDueTrades(nowSec);
+
+  let financialBlockers: string[] = [];
+  try {
+    const deleteTx = db.transaction(() => {
+      const userRow = db
+        .prepare(
+          `SELECT id, account_uid, username, email, password_hash, status, is_demo_sandbox, is_deleted
+           FROM users WHERE id = ?`
+        )
+        .get(userId) as
+        | {
+            id: number;
+            account_uid: string;
+            username: string;
+            email: string;
+            password_hash: string;
+            status: string;
+            is_demo_sandbox: number;
+            is_deleted: number;
+          }
+        | undefined;
+
+      if (!userRow || userRow.is_deleted === 1) {
+        throw new Error('ALREADY_DELETED');
+      }
+      if (userRow.is_demo_sandbox === 1) {
+        throw new Error('SANDBOX_PROTECTED');
+      }
+      if (!verifyPasswordSync(currentPassword, userRow.password_hash)) {
+        throw new Error('INVALID_PASSWORD');
+      }
+
+      const eligibility = evaluateDeletionEligibility(userId, userRow.is_demo_sandbox);
+      if (!eligibility.eligible) {
+        financialBlockers = eligibility.blockers;
+        throw new Error('FINANCIAL_BLOCKERS');
+      }
+
+      const normalizedEmail = userRow.email.trim().toLowerCase();
+      const accountUid = userRow.account_uid || `TXBD-${100000 + userId}`;
+
+      db.prepare(`
+        INSERT OR IGNORE INTO deleted_email_blocklist (
+          normalized_email, deleted_user_id, account_uid, reason, deleted_at
+        ) VALUES (?, ?, ?, 'USER_SELF_DELETE', datetime('now'))
+      `).run(normalizedEmail, userId, accountUid);
+
+      const updateUser = db
+        .prepare(`
+          UPDATE users
+          SET is_deleted = 1,
+              deleted_at = datetime('now'),
+              token_version = token_version + 1
+          WHERE id = ? AND is_deleted = 0
+        `)
+        .run(userId);
+
+      if (updateUser.changes !== 1) {
+        throw new Error('ALREADY_DELETED');
+      }
+
+      db.prepare(`
+        UPDATE wallets
+        SET is_unlocked = 0,
+            updated_at = datetime('now')
+        WHERE user_id = ?
+      `).run(userId);
+
+      db.prepare(
+        'UPDATE password_reset_tokens SET invalidated_at = ? WHERE user_id = ? AND used_at IS NULL AND invalidated_at IS NULL'
+      ).run(nowSec, userId);
+
+      logAdminAudit(
+        null,
+        userRow.username,
+        'ACCOUNT_DELETED_BY_USER',
+        'users',
+        userId,
+        {
+          accountUid,
+          normalizedEmail,
+          previousStatus: userRow.status,
+          demoBalancePreserved: eligibility.summary.demoBalance,
+          realBalancePreserved: eligibility.summary.realBalance,
+          emailPermanentlyBlocked: true,
+        },
+        req.ip
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('ADMIN', 0, 'SECURITY_ALERT', 'User Account Permanently Deleted', ?)
+      `).run(
+        `Trader ${userRow.username} (${accountUid}) permanently deleted their account. Email ${normalizedEmail} is permanently blocked from re-registration.`
+      );
+    });
+
+    deleteTx();
+  } catch (err: unknown) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'INVALID_PASSWORD') {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    if (code === 'SANDBOX_PROTECTED') {
+      res.status(403).json({ error: 'The shared demo sandbox account cannot be deleted.' });
+      return;
+    }
+    if (code === 'ALREADY_DELETED') {
+      res.status(403).json({ error: 'This account has already been permanently deleted.' });
+      return;
+    }
+    if (code === 'FINANCIAL_BLOCKERS') {
+      res.status(409).json({
+        error: financialBlockers[0] || 'Resolve all pending financial operations and trades before deleting your account.',
+        blockers: financialBlockers,
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to complete account deletion right now.' });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    message:
+      'Your account has been permanently deleted and your email address has been permanently blocked from future registration.',
+  });
 });
 
 publicAndUserRouter.get('/user/rewards', requireUser, (req: AuthedRequest, res) => {

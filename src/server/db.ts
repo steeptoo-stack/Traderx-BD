@@ -417,6 +417,18 @@ export function initDatabase() {
       expected_status TEXT NOT NULL CHECK (expected_status IN ('ACTIVE', 'SUSPENDED', 'DISABLED')),
       expires_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS deleted_email_blocklist (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      normalized_email TEXT NOT NULL UNIQUE,
+      deleted_user_id INTEGER NOT NULL REFERENCES users(id),
+      account_uid TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT 'USER_SELF_DELETE',
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_deleted_email_blocklist_email
+      ON deleted_email_blocklist(normalized_email);
   `);
 
   runSchemaMigrations();
@@ -452,6 +464,12 @@ function runSchemaMigrations() {
       'ALTER TABLE users ADD COLUMN account_permissions_json TEXT NOT NULL DEFAULT \'{"canTrade":true,"canDeposit":true,"canWithdraw":true}\''
     );
   }
+  if (!hasColumn('users', 'is_deleted')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!hasColumn('users', 'deleted_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN deleted_at TEXT');
+  }
 
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account_uid ON users(account_uid)');
   db.prepare(
@@ -476,6 +494,12 @@ function runSchemaMigrations() {
   ).run();
   db.prepare(
     "INSERT OR IGNORE INTO wallets (user_id, currency, balance, locked_balance, is_unlocked, compliance_approved) SELECT id, 'BDT', 0, 0, 0, 0 FROM users"
+  ).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO deleted_email_blocklist (normalized_email, deleted_user_id, account_uid, reason, deleted_at)
+     SELECT lower(trim(email)), id, COALESCE(account_uid, ''), 'USER_SELF_DELETE', COALESCE(deleted_at, datetime('now'))
+     FROM users
+     WHERE is_deleted = 1`
   ).run();
 
   if (!hasColumn('user_profiles', 'avatar_data_url')) {
@@ -637,6 +661,46 @@ function runSchemaMigrations() {
         ) THEN
           RAISE(ABORT, 'Account permission changes require verified Super Admin authorization.')
       END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_deleted_email_blocklist_no_update
+    BEFORE UPDATE ON deleted_email_blocklist
+    BEGIN
+      SELECT RAISE(ABORT, 'Deleted email blocklist records are permanent and cannot be modified.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_deleted_email_blocklist_no_delete
+    BEFORE DELETE ON deleted_email_blocklist
+    BEGIN
+      SELECT RAISE(ABORT, 'Deleted email blocklist records are permanent and cannot be deleted.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_no_undelete
+    BEFORE UPDATE OF is_deleted ON users
+    WHEN OLD.is_deleted = 1 AND NEW.is_deleted != 1
+    BEGIN
+      SELECT RAISE(ABORT, 'Permanently deleted accounts cannot be restored.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_block_deleted_email_insert
+    BEFORE INSERT ON users
+    WHEN EXISTS (
+      SELECT 1 FROM deleted_email_blocklist
+      WHERE normalized_email = lower(trim(NEW.email))
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'This email address has been permanently blocked due to account deletion. Please use a different email address.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_block_deleted_email_update
+    BEFORE UPDATE OF email ON users
+    WHEN EXISTS (
+      SELECT 1 FROM deleted_email_blocklist
+      WHERE normalized_email = lower(trim(NEW.email))
+        AND deleted_user_id != NEW.id
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'This email address has been permanently blocked due to account deletion. Please use a different email address.');
     END;
   `);
 }

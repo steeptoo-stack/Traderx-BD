@@ -207,6 +207,8 @@ export interface AuthedRequest extends Request {
     permissions: AccountPermissions;
     kyc_status: string;
     is_demo_sandbox: number;
+    is_deleted: number;
+    deleted_at: string | null;
     token_version: number;
     created_at: string;
   };
@@ -253,7 +255,8 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
   const user = db
     .prepare(
       `SELECT id, account_uid, username, email, status, status_reason, is_permanently_restricted,
-              account_permissions_json, kyc_status, is_demo_sandbox, token_version, created_at
+              account_permissions_json, kyc_status, is_demo_sandbox, is_deleted, deleted_at,
+              token_version, created_at
        FROM users WHERE id = ?`
     )
     .get(payload.userId) as
@@ -268,6 +271,8 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
         account_permissions_json: string;
         kyc_status: string;
         is_demo_sandbox: number;
+        is_deleted: number;
+        deleted_at: string | null;
         token_version: number;
         created_at: string;
       }
@@ -275,6 +280,13 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
 
   if (!user) {
     res.status(401).json({ error: 'Session is no longer valid. Please sign in again.' });
+    return;
+  }
+
+  if (user.is_deleted === 1) {
+    res.status(403).json({
+      error: 'This account has been permanently deleted and can no longer be accessed.',
+    });
     return;
   }
 

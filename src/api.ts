@@ -172,6 +172,22 @@ export const api = {
         { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
         'user'
       ),
+    getDeletionEligibility: () =>
+      request<import('./types').DeletionEligibilityResponse>(
+        '/api/user/deletion-eligibility',
+        {},
+        'user'
+      ),
+    deleteAccount: (body: {
+      currentPassword: string;
+      confirmationText: string;
+      acknowledged: boolean;
+    }) =>
+      request<{ ok: boolean; message: string }>(
+        '/api/user/delete-account',
+        { method: 'POST', body: JSON.stringify(body) },
+        'user'
+      ),
     getRewards: () =>
       request<import('./types').RewardsStats>('/api/user/rewards', {}, 'user'),
     getSupportTickets: () =>

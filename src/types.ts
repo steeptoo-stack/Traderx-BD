@@ -171,6 +171,7 @@ export interface UserSummaryMetrics {
   suspendedUsers: number;
   disabledUsers: number;
   restrictedUsers: number;
+  deletedUsers?: number;
   recentlyRegisteredUsers: number;
 }
 
@@ -198,6 +199,8 @@ export interface UserSessionData {
     status: string;
     status_reason?: string;
     is_permanently_restricted?: number;
+    is_deleted?: number;
+    deleted_at?: string | null;
     permissions?: AccountPermissions;
     kyc_status: string;
     is_demo_sandbox?: number;
@@ -208,6 +211,19 @@ export interface UserSessionData {
   realWallet: RealWallet;
   balanceAdjustments: BalanceAdjustment[];
   realWalletLedger?: RealWalletLedgerEntry[];
+}
+
+export interface DeletionEligibilityResponse {
+  eligible: boolean;
+  blockers: string[];
+  summary: {
+    pendingDeposits: number;
+    pendingWithdrawals: number;
+    openTrades: number;
+    realBalance: number;
+    realReserved: number;
+    demoBalance: number;
+  };
 }
 
 export interface TradePosition {
@@ -350,6 +366,7 @@ export interface AdminDashboardStats {
   activeUsers: number;
   suspendedUsers?: number;
   disabledUsers?: number;
+  deletedUsers?: number;
   pendingDeposits: number;
   approvedDeposits: number;
   rejectedDeposits: number;

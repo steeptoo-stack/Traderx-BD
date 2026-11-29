@@ -472,9 +472,22 @@ adminRouter.patch('/security/admins/:id/toggle', requireSuperAdmin(), (req: Auth
 
 adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
   const totalUsers = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
-  const activeUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'ACTIVE' AND is_permanently_restricted = 0").get() as { c: number }).c;
-  const suspendedUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'SUSPENDED'").get() as { c: number }).c;
-  const disabledUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'DISABLED' OR is_permanently_restricted = 1").get() as { c: number }).c;
+  const activeUsers = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM users WHERE status = 'ACTIVE' AND is_permanently_restricted = 0 AND is_deleted = 0")
+      .get() as { c: number }
+  ).c;
+  const suspendedUsers = (
+    db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'SUSPENDED' AND is_deleted = 0").get() as { c: number }
+  ).c;
+  const disabledUsers = (
+    db
+      .prepare("SELECT COUNT(*) as c FROM users WHERE (status = 'DISABLED' OR is_permanently_restricted = 1) AND is_deleted = 0")
+      .get() as { c: number }
+  ).c;
+  const deletedUsers = (
+    db.prepare('SELECT COUNT(*) as c FROM users WHERE is_deleted = 1').get() as { c: number }
+  ).c;
   const pendingDeposits = (
     db.prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE status IN ('PENDING', 'INFO_REQUESTED')").get() as {
       c: number;
@@ -522,6 +535,7 @@ adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
       activeUsers,
       suspendedUsers,
       disabledUsers,
+      deletedUsers,
       pendingDeposits,
       approvedDeposits,
       rejectedDeposits,
@@ -545,19 +559,22 @@ adminRouter.get('/users', requireAdmin('users:read'), (req, res) => {
 
   let statusClause = '';
   if (statusFilter === 'ACTIVE') {
-    statusClause = "AND u.status = 'ACTIVE' AND u.is_permanently_restricted = 0";
+    statusClause = "AND u.status = 'ACTIVE' AND u.is_permanently_restricted = 0 AND u.is_deleted = 0";
   } else if (statusFilter === 'SUSPENDED') {
-    statusClause = "AND u.status = 'SUSPENDED'";
+    statusClause = "AND u.status = 'SUSPENDED' AND u.is_deleted = 0";
   } else if (statusFilter === 'DISABLED') {
-    statusClause = "AND u.status = 'DISABLED'";
+    statusClause = "AND u.status = 'DISABLED' AND u.is_deleted = 0";
   } else if (statusFilter === 'RESTRICTED') {
-    statusClause = 'AND u.is_permanently_restricted = 1';
+    statusClause = 'AND u.is_permanently_restricted = 1 AND u.is_deleted = 0';
+  } else if (statusFilter === 'DELETED') {
+    statusClause = 'AND u.is_deleted = 1';
   }
 
   const users = db
     .prepare(`
       SELECT u.id, u.account_uid, u.username, u.email, u.status, u.status_reason, u.status_updated_at,
-             u.is_permanently_restricted, u.account_permissions_json, u.kyc_status, u.is_demo_sandbox,
+             u.is_permanently_restricted, u.is_deleted, u.deleted_at, u.account_permissions_json,
+             u.kyc_status, u.is_demo_sandbox,
              u.created_at, u.last_login_at, sau.username as status_updated_by_username,
              p.full_name, p.phone, p.country, p.nid_number, p.address, p.avatar_data_url,
              da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
@@ -584,10 +601,11 @@ adminRouter.get('/users', requireAdmin('users:read'), (req, res) => {
     .prepare(`
       SELECT
         COUNT(*) as totalUsers,
-        SUM(CASE WHEN status = 'ACTIVE' AND is_permanently_restricted = 0 THEN 1 ELSE 0 END) as activeUsers,
-        SUM(CASE WHEN status = 'SUSPENDED' THEN 1 ELSE 0 END) as suspendedUsers,
-        SUM(CASE WHEN status = 'DISABLED' THEN 1 ELSE 0 END) as disabledUsers,
-        SUM(CASE WHEN is_permanently_restricted = 1 THEN 1 ELSE 0 END) as restrictedUsers,
+        SUM(CASE WHEN status = 'ACTIVE' AND is_permanently_restricted = 0 AND is_deleted = 0 THEN 1 ELSE 0 END) as activeUsers,
+        SUM(CASE WHEN status = 'SUSPENDED' AND is_deleted = 0 THEN 1 ELSE 0 END) as suspendedUsers,
+        SUM(CASE WHEN status = 'DISABLED' AND is_deleted = 0 THEN 1 ELSE 0 END) as disabledUsers,
+        SUM(CASE WHEN is_permanently_restricted = 1 AND is_deleted = 0 THEN 1 ELSE 0 END) as restrictedUsers,
+        SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) as deletedUsers,
         SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) as recentlyRegisteredUsers
       FROM users
     `)
@@ -601,6 +619,7 @@ adminRouter.get('/users', requireAdmin('users:read'), (req, res) => {
       suspendedUsers: Number(summary.suspendedUsers || 0),
       disabledUsers: Number(summary.disabledUsers || 0),
       restrictedUsers: Number(summary.restrictedUsers || 0),
+      deletedUsers: Number(summary.deletedUsers || 0),
       recentlyRegisteredUsers: Number(summary.recentlyRegisteredUsers || 0),
     },
   });
@@ -667,7 +686,7 @@ adminRouter.patch('/users/:id/status', requireSuperAdmin(), (req: AuthedRequest,
     let resultPayload: Record<string, unknown> = {};
     const tx = db.transaction(() => {
       const target = db
-        .prepare('SELECT id, username, account_uid, status, is_permanently_restricted FROM users WHERE id = ?')
+        .prepare('SELECT id, username, account_uid, status, is_permanently_restricted, is_deleted FROM users WHERE id = ?')
         .get(userId) as
         | {
             id: number;
@@ -675,10 +694,14 @@ adminRouter.patch('/users/:id/status', requireSuperAdmin(), (req: AuthedRequest,
             account_uid: string;
             status: string;
             is_permanently_restricted: number;
+            is_deleted: number;
           }
         | undefined;
       if (!target) {
         throw new Error('USER_NOT_FOUND');
+      }
+      if (target.is_deleted === 1) {
+        throw new Error('USER_PERMANENTLY_DELETED');
       }
 
       const previousStatusLabel =
@@ -769,6 +792,10 @@ adminRouter.patch('/users/:id/status', requireSuperAdmin(), (req: AuthedRequest,
       res.status(404).json({ error: 'User account not found.' });
       return;
     }
+    if (msg === 'USER_PERMANENTLY_DELETED') {
+      res.status(409).json({ error: 'Permanently deleted accounts cannot be modified or reactivated.' });
+      return;
+    }
     res.status(500).json({ error: 'Unable to update user account status.' });
   }
 });
@@ -802,17 +829,19 @@ adminRouter.patch('/users/:id/permissions', requireSuperAdmin(), (req: AuthedReq
   try {
     const tx = db.transaction(() => {
       const target = db
-        .prepare('SELECT id, username, account_uid, status, account_permissions_json FROM users WHERE id = ?')
+        .prepare('SELECT id, username, account_uid, status, is_deleted, account_permissions_json FROM users WHERE id = ?')
         .get(userId) as
         | {
             id: number;
             username: string;
             account_uid: string;
             status: string;
+            is_deleted: number;
             account_permissions_json: string;
           }
         | undefined;
       if (!target) throw new Error('USER_NOT_FOUND');
+      if (target.is_deleted === 1) throw new Error('USER_PERMANENTLY_DELETED');
 
       const expiresAt = Math.floor(Date.now() / 1000) + 30;
       db.prepare(
@@ -862,8 +891,13 @@ adminRouter.patch('/users/:id/permissions', requireSuperAdmin(), (req: AuthedReq
     tx();
     res.json({ ok: true, permissions: nextPerms });
   } catch (err: unknown) {
-    if (err instanceof Error && err.message === 'USER_NOT_FOUND') {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'USER_NOT_FOUND') {
       res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (code === 'USER_PERMANENTLY_DELETED') {
+      res.status(409).json({ error: 'Permanently deleted accounts cannot be modified or reactivated.' });
       return;
     }
     res.status(500).json({ error: 'Failed to update account permissions.' });
@@ -875,7 +909,8 @@ adminRouter.get('/users/:id/history', requireAdmin('users:read'), (req, res) => 
   const user = db
     .prepare(`
       SELECT u.id, u.account_uid, u.username, u.email, u.status, u.status_reason, u.status_updated_at,
-             u.is_permanently_restricted, u.account_permissions_json, u.kyc_status, u.is_demo_sandbox,
+             u.is_permanently_restricted, u.is_deleted, u.deleted_at, u.account_permissions_json,
+             u.kyc_status, u.is_demo_sandbox,
              u.created_at, u.last_login_at, sau.username as status_updated_by_username,
              p.full_name, p.phone, p.country, p.nid_number, p.address,
              da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
@@ -960,6 +995,18 @@ adminRouter.patch('/users/:id/kyc', requireAdmin('kyc'), (req: AuthedRequest, re
   const { kycStatus, unlockRealWallet } = req.body ?? {};
   if (!['UNVERIFIED', 'PENDING_KYC', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
     res.status(400).json({ error: 'Invalid KYC status.' });
+    return;
+  }
+
+  const target = db
+    .prepare('SELECT id, is_deleted FROM users WHERE id = ?')
+    .get(userId) as { id: number; is_deleted: number } | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User account not found.' });
+    return;
+  }
+  if (target.is_deleted === 1) {
+    res.status(409).json({ error: 'Permanently deleted accounts cannot have KYC status modified.' });
     return;
   }
 

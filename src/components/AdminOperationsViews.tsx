@@ -175,10 +175,13 @@ export const AdminUsersView: React.FC<{
 
   const computedSummary: UserSummaryMetrics = summary || {
     totalUsers: users.length,
-    activeUsers: users.filter((u) => u.status === 'ACTIVE' && Number(u.is_permanently_restricted || 0) === 0).length,
-    suspendedUsers: users.filter((u) => u.status === 'SUSPENDED').length,
-    disabledUsers: users.filter((u) => u.status === 'DISABLED').length,
-    restrictedUsers: users.filter((u) => Number(u.is_permanently_restricted || 0) === 1).length,
+    activeUsers: users.filter(
+      (u) => u.status === 'ACTIVE' && Number(u.is_permanently_restricted || 0) === 0 && Number(u.is_deleted || 0) === 0
+    ).length,
+    suspendedUsers: users.filter((u) => u.status === 'SUSPENDED' && Number(u.is_deleted || 0) === 0).length,
+    disabledUsers: users.filter((u) => u.status === 'DISABLED' && Number(u.is_deleted || 0) === 0).length,
+    restrictedUsers: users.filter((u) => Number(u.is_permanently_restricted || 0) === 1 && Number(u.is_deleted || 0) === 0).length,
+    deletedUsers: users.filter((u) => Number(u.is_deleted || 0) === 1).length,
     recentlyRegisteredUsers: 0,
   };
 
@@ -216,7 +219,7 @@ export const AdminUsersView: React.FC<{
             </div>
           ) : (
             <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
-              {(['ALL', 'ACTIVE', 'SUSPENDED', 'DISABLED', 'RESTRICTED'] as const).map((st) => (
+              {(['ALL', 'ACTIVE', 'SUSPENDED', 'DISABLED', 'RESTRICTED', 'DELETED'] as const).map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -259,7 +262,13 @@ export const AdminUsersView: React.FC<{
             {
               label: 'Disabled / Restricted',
               value: computedSummary.disabledUsers,
-              sub: computedSummary.restrictedUsers > 0 ? `${computedSummary.restrictedUsers} permanent` : undefined,
+              sub:
+                [
+                  computedSummary.restrictedUsers > 0 ? `${computedSummary.restrictedUsers} permanent` : '',
+                  (computedSummary.deletedUsers || 0) > 0 ? `${computedSummary.deletedUsers} deleted` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || undefined,
               accent: 'text-rose-400',
             },
             { label: 'Recent (7 Days)', value: computedSummary.recentlyRegisteredUsers, accent: 'text-blue-400' },
@@ -315,6 +324,7 @@ export const AdminUsersView: React.FC<{
               <tbody className="divide-y divide-slate-800/60">
                 {filteredUsers.map((u) => {
                   const uid = Number(u.id);
+                  const isDeleted = Number(u.is_deleted || 0) === 1;
                   const statusStr = String(u.status || 'ACTIVE');
                   const isRestricted = Number(u.is_permanently_restricted || 0) === 1;
                   const perms = (u.permissions as AccountPermissions | undefined) || {
@@ -363,7 +373,9 @@ export const AdminUsersView: React.FC<{
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
-                              isRestricted
+                              isDeleted
+                                ? 'bg-rose-950/80 border-rose-700 text-rose-200'
+                                : isRestricted
                                 ? 'bg-rose-950/70 border-rose-700 text-rose-200'
                                 : statusStr === 'ACTIVE'
                                 ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
@@ -372,12 +384,17 @@ export const AdminUsersView: React.FC<{
                                 : 'bg-rose-950/50 border-rose-800/70 text-rose-300'
                             }`}
                           >
-                            {isRestricted ? 'PERMANENTLY RESTRICTED' : statusStr}
+                            {isDeleted ? 'DELETED' : isRestricted ? 'PERMANENTLY RESTRICTED' : statusStr}
                           </span>
                           <span className="text-[10px] font-mono text-slate-400">
                             KYC: {String(u.kyc_status)}
                           </span>
                         </div>
+                        {isDeleted && Boolean(u.deleted_at) && (
+                          <div className="text-[10px] font-mono text-rose-300/90 mt-1">
+                            Deleted: {String(u.deleted_at)} (Email Blocked)
+                          </div>
+                        )}
                         <div className="flex flex-wrap gap-1 mt-1.5 text-[10px] font-mono">
                           <span className={perms.canTrade ? 'text-emerald-400' : 'text-rose-400'}>
                             {perms.canTrade ? 'Trade:ON' : 'Trade:OFF'}
@@ -417,7 +434,7 @@ export const AdminUsersView: React.FC<{
                           </div>
                         ) : (
                           <div className="inline-flex flex-wrap justify-end gap-1.5 max-w-[320px]">
-                            {isSuperAdmin && statusStr === 'ACTIVE' && !isRestricted && (
+                            {isSuperAdmin && !isDeleted && statusStr === 'ACTIVE' && !isRestricted && (
                               <>
                                 <button
                                   type="button"
@@ -437,7 +454,7 @@ export const AdminUsersView: React.FC<{
                                 </button>
                               </>
                             )}
-                            {isSuperAdmin && statusStr === 'SUSPENDED' && (
+                            {isSuperAdmin && !isDeleted && statusStr === 'SUSPENDED' && (
                               <>
                                 <button
                                   type="button"
@@ -456,7 +473,7 @@ export const AdminUsersView: React.FC<{
                                 </button>
                               </>
                             )}
-                            {isSuperAdmin && (statusStr === 'DISABLED' || isRestricted) && (
+                            {isSuperAdmin && !isDeleted && (statusStr === 'DISABLED' || isRestricted) && (
                               <button
                                 type="button"
                                 onClick={() => openStatusActionModal(u, 'REACTIVATE')}
@@ -466,7 +483,7 @@ export const AdminUsersView: React.FC<{
                                 Reactivate
                               </button>
                             )}
-                            {isSuperAdmin && !isRestricted && (
+                            {isSuperAdmin && !isDeleted && !isRestricted && (
                               <button
                                 type="button"
                                 onClick={() => openStatusActionModal(u, 'RESTRICT')}
@@ -477,7 +494,7 @@ export const AdminUsersView: React.FC<{
                                 Restrict
                               </button>
                             )}
-                            {isSuperAdmin && (
+                            {isSuperAdmin && !isDeleted && (
                               <button
                                 type="button"
                                 onClick={() => openPermissionsModal(u)}
