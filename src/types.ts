@@ -100,17 +100,51 @@ export interface RealWallet {
   currency: string;
   balance: number;
   locked_balance: number;
+  total_balance?: number;
+  reserved_balance?: number;
+  available_balance?: number;
   is_unlocked: number;
   compliance_approved: number;
   updated_at: string;
 }
 
-export interface BalanceAdjustment {
+export type RealWalletLedgerEntryType =
+  | 'ADMIN_CREDIT'
+  | 'ADMIN_DEBIT'
+  | 'VERIFIED_DEPOSIT'
+  | 'WITHDRAWAL_RESERVE'
+  | 'WITHDRAWAL_PAID'
+  | 'WITHDRAWAL_REJECT_RELEASE';
+
+export interface RealWalletLedgerEntry {
   id: number;
   user_id: number;
   username?: string;
+  account_uid?: string;
+  entry_type: RealWalletLedgerEntryType;
+  amount: number;
+  total_before: number;
+  total_after: number;
+  reserved_before: number;
+  reserved_after: number;
+  available_before: number;
+  available_after: number;
+  reference_type: string;
+  reference_id: string;
+  description: string;
+  admin_id?: number | null;
+  admin_username?: string | null;
+  created_at: string;
+}
+
+export interface BalanceAdjustment {
+  id: number;
+  user_id: number;
+  account_uid?: string;
+  username?: string;
   admin_username?: string;
   wallet_type: 'DEMO' | 'REAL';
+  adjustment_type?: string;
   previous_balance: number;
   new_balance: number;
   adjustment_amount: number;
@@ -173,6 +207,7 @@ export interface UserSessionData {
   demoAccount: DemoAccount;
   realWallet: RealWallet;
   balanceAdjustments: BalanceAdjustment[];
+  realWalletLedger?: RealWalletLedgerEntry[];
 }
 
 export interface TradePosition {
@@ -260,6 +295,7 @@ export interface RewardsStats {
 export interface WithdrawalRequest {
   id: number;
   user_id: number;
+  account_uid?: string;
   username?: string;
   email?: string;
   wallet_type: 'DEMO' | 'REAL';
@@ -267,12 +303,18 @@ export interface WithdrawalRequest {
   payment_method_name: string;
   destination_account: string;
   amount: number;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  is_reserved?: number;
+  user_note?: string;
+  status: 'PENDING' | 'APPROVED' | 'PAID' | 'REJECTED';
   admin_notes?: string;
   rejection_reason?: string;
+  payment_reference?: string;
+  payment_proof_url?: string | null;
   reviewed_by_username?: string | null;
+  paid_by_username?: string | null;
   created_at: string;
   reviewed_at?: string | null;
+  paid_at?: string | null;
 }
 
 export interface AppNotification {

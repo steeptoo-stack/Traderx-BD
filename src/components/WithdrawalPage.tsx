@@ -23,7 +23,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
   userSession,
   paymentMethods,
   limits,
-  compliance,
+  compliance: _compliance,
   onRequireAuth,
   onRefreshUser,
   onNavigateProfile,
@@ -32,6 +32,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
   const [methodId, setMethodId] = useState<number>(paymentMethods[0]?.id || 0);
   const [destinationAccount, setDestinationAccount] = useState('');
   const [amountInput, setAmountInput] = useState(String(limits.minDeposit || 500));
+  const [noteInput, setNoteInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -61,7 +62,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-6 sm:p-8 text-center space-y-4">
         <h1 className="text-xl font-display font-bold text-slate-100">Withdraw Funds</h1>
         <p className="text-sm text-slate-400 max-w-md mx-auto">
-          Sign in to withdraw from your verified Real Wallet. Demo funds are virtual and cannot be withdrawn.
+          Sign in to withdraw from your Real Wallet. Demo funds are virtual and cannot be withdrawn.
         </p>
         <button
           type="button"
@@ -74,10 +75,13 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
     );
   }
 
-  const realUnlocked =
-    compliance.realMoneyEnabled &&
-    Boolean(userSession.realWallet.is_unlocked) &&
-    Boolean(userSession.realWallet.compliance_approved);
+  const totalBalance = Number(userSession.realWallet.balance || 0);
+  const reservedBalance = Number(userSession.realWallet.locked_balance || 0);
+  const availableBalance = Math.max(0, Number((totalBalance - reservedBalance).toFixed(2)));
+
+  const walletUnlocked = userSession.realWallet.is_unlocked === 1;
+  const withdrawAllowed = userSession.user.permissions?.canWithdraw !== false;
+  const canSubmitWithdrawal = walletUnlocked && withdrawAllowed;
 
   const selectedMethod = paymentMethods.find((m) => m.id === methodId);
 
@@ -91,8 +95,14 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       setErrorMsg(`Minimum withdrawal amount is ${formatBDT(limits.minDeposit)}.`);
       return;
     }
+    if (parsedAmount > availableBalance) {
+      setErrorMsg(
+        `Requested amount exceeds Available Withdrawal Balance (${formatBDT(availableBalance, true)}).`
+      );
+      return;
+    }
     if (destinationAccount.trim().length < 5) {
-      setErrorMsg('Enter a valid receiving account number or wallet address.');
+      setErrorMsg('Enter a valid receiving account number or recipient details.');
       return;
     }
 
@@ -103,9 +113,11 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
         paymentMethodId: methodId,
         destinationAccount: destinationAccount.trim(),
         amount: parsedAmount,
+        note: noteInput.trim() || undefined,
       });
       setStatusMsg(res.message);
       setDestinationAccount('');
+      setNoteInput('');
       await loadWithdrawals();
       onRefreshUser();
     } catch (err: unknown) {
@@ -122,52 +134,58 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
           Withdraw Real Wallet Funds
         </h1>
         <p className="text-xs sm:text-sm text-slate-400 mt-1">
-          Requested amounts are safely reserved until reviewed and processed by an administrator.
+          Requested amounts move to Reserved Balance until an administrator completes manual payout. Demo Wallet funds cannot be withdrawn.
         </p>
       </div>
 
       {/* Real Wallet Balance Summary (strictly separated from Demo) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-4">
-          <div className="text-xs text-slate-400">Available Real Balance</div>
+          <div className="text-xs text-slate-400">Available Withdrawal</div>
+          <div className="text-xl font-mono font-bold tabular-nums text-emerald-400 mt-1">
+            {formatBDT(availableBalance, true)}
+          </div>
+        </div>
+        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-4">
+          <div className="text-xs text-slate-400">Total Real Balance</div>
           <div className="text-xl font-mono font-bold tabular-nums text-slate-100 mt-1">
-            {formatBDT(userSession.realWallet.balance, true)}
+            {formatBDT(totalBalance, true)}
           </div>
         </div>
         <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-4">
           <div className="text-xs text-slate-400">Reserved (Pending)</div>
           <div className="text-xl font-mono font-bold tabular-nums text-amber-400 mt-1">
-            {formatBDT(userSession.realWallet.locked_balance || 0, true)}
+            {formatBDT(reservedBalance, true)}
           </div>
         </div>
-        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between">
+        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between gap-2">
           <div>
-            <div className="text-xs text-slate-400">Withdrawal Eligibility</div>
+            <div className="text-xs text-slate-400">Wallet Status</div>
             <div
               className={`text-sm font-semibold mt-1 flex items-center gap-1.5 ${
-                realUnlocked ? 'text-emerald-400' : 'text-amber-300'
+                canSubmitWithdrawal ? 'text-emerald-400' : 'text-amber-300'
               }`}
             >
-              {realUnlocked ? (
+              {canSubmitWithdrawal ? (
                 <>
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Unlocked & Verified</span>
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Unlocked</span>
                 </>
               ) : (
                 <>
-                  <Lock className="w-4 h-4" />
-                  <span>Locked</span>
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>{!walletUnlocked ? 'Locked' : 'Disabled'}</span>
                 </>
               )}
             </div>
           </div>
-          {!realUnlocked && (
+          {!canSubmitWithdrawal && (
             <button
               type="button"
               onClick={onNavigateProfile}
-              className="px-3 py-1.5 min-h-[36px] rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 whitespace-nowrap"
+              className="px-2.5 py-1.5 min-h-[34px] rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 whitespace-nowrap"
             >
-              Verify KYC
+              View Wallet
             </button>
           )}
         </div>
@@ -190,7 +208,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
           {paymentMethods.map((m) => (
             <button
               key={m.id}
@@ -214,7 +232,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label htmlFor="withdraw-account" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Receiving {selectedMethod?.name || ''} Account Number / Address
+              Recipient {selectedMethod?.name || ''} Account Details
             </label>
             <input
               id="withdraw-account"
@@ -222,7 +240,9 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
               value={destinationAccount}
               onChange={(e) => setDestinationAccount(e.target.value)}
               placeholder={
-                selectedMethod?.code === 'BINANCE'
+                selectedMethod?.code === 'BANK'
+                  ? 'Bank Name, Account Name & Account Number'
+                  : selectedMethod?.code === 'BINANCE'
                   ? 'Enter your Binance Pay UID / Wallet'
                   : 'Enter your 11-digit mobile wallet number'
               }
@@ -253,6 +273,21 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
           </div>
         </div>
 
+        <div>
+          <label htmlFor="withdraw-note" className="block text-xs font-medium text-slate-300 mb-1.5">
+            Note (optional)
+          </label>
+          <input
+            id="withdraw-note"
+            type="text"
+            value={noteInput}
+            onChange={(e) => setNoteInput(e.target.value)}
+            maxLength={240}
+            placeholder="Optional payout note or branch details for the administrator"
+            className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700/80 focus:border-blue-500 rounded-xl px-3.5 py-2 text-xs text-slate-100 outline-none"
+          />
+        </div>
+
         {errorMsg && (
           <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
             {errorMsg}
@@ -266,14 +301,16 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
 
         <button
           type="submit"
-          disabled={submitting || !realUnlocked}
+          disabled={submitting || !canSubmitWithdrawal}
           className="w-full sm:w-auto px-6 py-3 min-h-[48px] rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-semibold text-sm transition-colors"
         >
           {submitting
             ? 'Submitting Withdrawal...'
-            : realUnlocked
+            : canSubmitWithdrawal
             ? 'Submit Withdrawal Request'
-            : 'Real Wallet Locked Until Authorized'}
+            : !walletUnlocked
+            ? 'Real Wallet Locked by Admin'
+            : 'Withdrawals Disabled by Admin'}
         </button>
       </form>
 
@@ -295,10 +332,10 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
                 <tr>
                   <th className="py-2.5 px-4 font-medium">ID</th>
                   <th className="py-2.5 px-4 font-medium">Method</th>
-                  <th className="py-2.5 px-4 font-medium">Receiving Account</th>
+                  <th className="py-2.5 px-4 font-medium">Recipient Details</th>
                   <th className="py-2.5 px-4 font-medium text-right">Amount</th>
                   <th className="py-2.5 px-4 font-medium">Status</th>
-                  <th className="py-2.5 px-4 font-medium">Note</th>
+                  <th className="py-2.5 px-4 font-medium">Ref / Admin Note</th>
                   <th className="py-2.5 px-4 font-medium">Date</th>
                 </tr>
               </thead>
@@ -307,14 +344,21 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
                   <tr key={w.id} className="hover:bg-slate-800/20">
                     <td className="py-2.5 px-4 font-mono text-slate-400">#{w.id}</td>
                     <td className="py-2.5 px-4 text-slate-200">{w.payment_method_name}</td>
-                    <td className="py-2.5 px-4 font-mono text-slate-300">{w.destination_account}</td>
+                    <td className="py-2.5 px-4">
+                      <div className="font-mono text-slate-300">{w.destination_account}</div>
+                      {w.user_note && (
+                        <div className="text-[11px] text-slate-500 mt-0.5">{w.user_note}</div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100">
                       {formatBDT(w.amount, true)}
                     </td>
                     <td
                       className={`py-2.5 px-4 font-semibold ${
-                        w.status === 'APPROVED'
+                        w.status === 'PAID'
                           ? 'text-emerald-400'
+                          : w.status === 'APPROVED'
+                          ? 'text-blue-400'
                           : w.status === 'REJECTED'
                           ? 'text-rose-400'
                           : 'text-amber-400'
@@ -322,8 +366,8 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
                     >
                       {w.status}
                     </td>
-                    <td className="py-2.5 px-4 text-slate-400">
-                      {w.rejection_reason || w.admin_notes || '—'}
+                    <td className="py-2.5 px-4 text-slate-300 font-mono">
+                      {w.payment_reference || w.rejection_reason || w.admin_notes || '—'}
                     </td>
                     <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
                       {w.created_at}

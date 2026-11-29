@@ -160,6 +160,10 @@ export const DepositPage: React.FC<DepositPageProps> = ({
       onRequireAuth();
       return;
     }
+    if (userSession.user.permissions?.canDeposit === false) {
+      setErrorMsg('Deposit requests have been disabled on this account by the Super Admin.');
+      return;
+    }
     if (!selectedMethod) {
       setErrorMsg('Please select a payment method.');
       return;
@@ -275,6 +279,18 @@ export const DepositPage: React.FC<DepositPageProps> = ({
           </div>
         ))}
       </div>
+
+      {userSession?.user.permissions?.canDeposit === false && (
+        <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-700/50 flex items-start gap-3">
+          <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+          <div className="text-xs text-rose-200/90 space-y-1">
+            <p className="font-semibold text-rose-200">Deposit Requests Disabled</p>
+            <p>
+              Deposit submissions are currently disabled for your account by the Super Admin.
+            </p>
+          </div>
+        </div>
+      )}
 
       {!compliance.realMoneyEnabled && (
         <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-700/50 flex items-start gap-3">

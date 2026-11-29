@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldAlert, ShieldCheck, History, Sliders, Ban, CheckCircle2, PauseCircle } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, History, Sliders, Ban, CheckCircle2, PauseCircle, Eye, Upload } from 'lucide-react';
 import { api, formatBDT, formatPrice } from '../api';
 import type {
   AccountPermissions,
@@ -895,24 +895,106 @@ export const AdminWithdrawalsView: React.FC<{
   withdrawals: WithdrawalRequest[];
   onRefresh: () => void;
 }> = ({ withdrawals, onRefresh }) => {
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'PAID' | 'REJECTED'>('ALL');
   const [selected, setSelected] = useState<WithdrawalRequest | null>(null);
   const [adminNotes, setAdminNotes] = useState('');
   const [rejectionReason, setRejectionReason] = useState('');
+  const [paymentSentConfirmed, setPaymentSentConfirmed] = useState(false);
+  const [paymentReference, setPaymentReference] = useState('');
+  const [paymentProofUrl, setPaymentProofUrl] = useState<string>('');
+  const [proofModalUrl, setProofModalUrl] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const openReview = (w: WithdrawalRequest) => {
+    setSelected(w);
+    setAdminNotes(w.admin_notes || '');
+    setRejectionReason('');
+    setPaymentSentConfirmed(false);
+    setPaymentReference('');
+    setPaymentProofUrl('');
+    setErr(null);
+  };
+
+  const handleProofFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setErr(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setErr('Payment proof image must be PNG, JPEG, or WebP.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setErr('Payment proof image must be smaller than 2 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setPaymentProofUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleApprove = async (id: number) => {
     setErr(null);
     setMsg(null);
+    setSubmitting(true);
     try {
       await api.admin.approveWithdrawal(id, adminNotes);
-      setMsg(`Withdrawal #${id} approved and wallet debited.`);
+      setMsg(
+        `Withdrawal #${id} APPROVED (funds remain reserved until you confirm payout with Mark as Paid).`
+      );
       setSelected(null);
       setAdminNotes('');
       onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Approval failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleMarkPaid = async (id: number) => {
+    setErr(null);
+    setMsg(null);
+    if (!paymentSentConfirmed) {
+      setErr('Please confirm that payment has been sent before marking this withdrawal as PAID.');
+      return;
+    }
+    if (paymentReference.trim().length < 3) {
+      setErr('Enter the payment transaction reference (minimum 3 characters).');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await api.admin.markWithdrawalPaid(id, {
+        paymentSentConfirmed: true,
+        paymentReference: paymentReference.trim(),
+        paymentProofUrl: paymentProofUrl.trim() || null,
+        adminNotes: adminNotes.trim(),
+      });
+      const payout = res.payout as {
+        totalBalance?: number;
+        availableBalance?: number;
+        paymentReference?: string;
+      };
+      setMsg(
+        `Withdrawal #${id} marked PAID (Ref: ${payout.paymentReference || paymentReference.trim()}). Total Real Balance: ${formatBDT(
+          Number(payout.totalBalance || 0),
+          true
+        )} · Available: ${formatBDT(Number(payout.availableBalance || 0), true)}.`
+      );
+      setSelected(null);
+      setPaymentSentConfirmed(false);
+      setPaymentReference('');
+      setPaymentProofUrl('');
+      setAdminNotes('');
+      onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to mark withdrawal as Paid.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -923,14 +1005,19 @@ export const AdminWithdrawalsView: React.FC<{
       setErr('Enter a rejection reason (minimum 3 characters).');
       return;
     }
+    setSubmitting(true);
     try {
       await api.admin.rejectWithdrawal(id, rejectionReason.trim());
-      setMsg(`Withdrawal #${id} rejected and user notified.`);
+      setMsg(
+        `Withdrawal #${id} rejected. Reserved amount has been returned to the user's Available Withdrawal Balance.`
+      );
       setSelected(null);
       setRejectionReason('');
       onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Rejection failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -943,13 +1030,15 @@ export const AdminWithdrawalsView: React.FC<{
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-display font-bold text-slate-100">Withdrawal Requests</h2>
+          <h2 className="text-lg font-display font-bold text-slate-100">
+            Manual Withdrawal Requests
+          </h2>
           <p className="text-xs text-slate-400">
-            Review pending withdrawal requests across Demo Simulation and authorized Real Wallets.
+            Review Real Wallet withdrawals, approve for payout, reject to release reserved funds, or confirm manual payout with Mark as Paid.
           </p>
         </div>
-        <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
-          {(['ALL', 'PENDING', 'APPROVED', 'REJECTED'] as const).map((st) => (
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
+          {(['ALL', 'PENDING', 'APPROVED', 'PAID', 'REJECTED'] as const).map((st) => (
             <button
               key={st}
               type="button"
@@ -970,59 +1059,102 @@ export const AdminWithdrawalsView: React.FC<{
       <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
         <div className="overflow-x-auto">
           {filtered.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">No withdrawal requests match the selected filter.</div>
+            <div className="p-6 text-center text-xs text-slate-500">
+              No withdrawal requests match the selected filter.
+            </div>
           ) : (
             <table className="w-full text-left text-xs">
               <thead className="text-slate-400 border-b border-slate-800/80">
                 <tr>
-                  <th className="py-2.5 px-3 font-medium">User</th>
-                  <th className="py-2.5 px-3 font-medium">Wallet / Method</th>
-                  <th className="py-2.5 px-3 font-medium">Destination</th>
+                  <th className="py-2.5 px-3 font-medium">Request ID</th>
+                  <th className="py-2.5 px-3 font-medium">User / UID</th>
                   <th className="py-2.5 px-3 font-medium text-right">Amount</th>
-                  <th className="py-2.5 px-3 font-medium">Requested</th>
+                  <th className="py-2.5 px-3 font-medium">Method</th>
+                  <th className="py-2.5 px-3 font-medium">Recipient Details &amp; Note</th>
+                  <th className="py-2.5 px-3 font-medium">Request Date</th>
                   <th className="py-2.5 px-3 font-medium">Status</th>
+                  <th className="py-2.5 px-3 font-medium">Payment Ref / Proof</th>
                   <th className="py-2.5 px-3 font-medium text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {filtered.map((w) => (
-                  <tr key={w.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-3 text-slate-200">{w.username}</td>
-                    <td className="py-2.5 px-3 text-slate-300">
-                      {w.wallet_type} · {w.payment_method_name}
+                  <tr key={w.id} className="hover:bg-slate-800/30 align-top">
+                    <td className="py-2.5 px-3 font-mono text-slate-400">#{w.id}</td>
+                    <td className="py-2.5 px-3">
+                      <div className="text-slate-100 font-medium">{w.username}</div>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        {w.account_uid || `User #${w.user_id}`}
+                      </div>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-300">{w.destination_account}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-100">
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-100 font-semibold">
                       {formatBDT(w.amount, true)}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-400">{w.created_at}</td>
-                    <td
-                      className={`py-2.5 px-3 font-medium ${
-                        w.status === 'APPROVED'
-                          ? 'text-emerald-400'
-                          : w.status === 'REJECTED'
-                          ? 'text-rose-400'
-                          : 'text-amber-400'
-                      }`}
-                    >
-                      {w.status}
+                    <td className="py-2.5 px-3 text-slate-200">{w.payment_method_name}</td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-mono text-slate-200">{w.destination_account}</div>
+                      {w.user_note && (
+                        <div className="text-[11px] text-slate-400 mt-0.5">Note: {w.user_note}</div>
+                      )}
                     </td>
-                    <td className="py-2.5 px-3 text-right">
-                      {w.status === 'PENDING' ? (
+                    <td className="py-2.5 px-3 font-mono text-slate-400 whitespace-nowrap">
+                      {w.created_at}
+                    </td>
+                    <td className="py-2.5 px-3 font-semibold">
+                      <span
+                        className={
+                          w.status === 'PAID'
+                            ? 'text-emerald-400'
+                            : w.status === 'APPROVED'
+                            ? 'text-blue-400'
+                            : w.status === 'REJECTED'
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
+                        }
+                      >
+                        {w.status}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-[11px]">
+                      {w.payment_reference ? (
+                        <div className="font-mono text-emerald-300">{w.payment_reference}</div>
+                      ) : w.rejection_reason ? (
+                        <div className="text-rose-300 truncate max-w-[160px]" title={w.rejection_reason}>
+                          {w.rejection_reason}
+                        </div>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                      {w.payment_proof_url && (
+                        w.payment_proof_url.startsWith('data:image/') ? (
+                          <button
+                            type="button"
+                            onClick={() => setProofModalUrl(w.payment_proof_url!)}
+                            className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 mt-0.5"
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>View Proof</span>
+                          </button>
+                        ) : (
+                          <div className="font-mono text-slate-400 truncate max-w-[160px]">
+                            {w.payment_proof_url}
+                          </div>
+                        )
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      {w.status === 'PENDING' || w.status === 'APPROVED' ? (
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelected(w);
-                            setAdminNotes('');
-                            setRejectionReason('');
-                            setErr(null);
-                          }}
+                          onClick={() => openReview(w)}
                           className="px-2.5 py-1 rounded bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30"
                         >
-                          Review
+                          {w.status === 'APPROVED' ? 'Mark Paid / Review' : 'Review'}
                         </button>
                       ) : (
-                        <span className="text-slate-500">{w.reviewed_by_username || 'Processed'}</span>
+                        <span className="text-slate-500">
+                          {w.paid_by_username || w.reviewed_by_username || 'Finalized'}
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -1035,14 +1167,18 @@ export const AdminWithdrawalsView: React.FC<{
 
       {selected && (
         <div className="bg-[#111827] border border-blue-500/40 rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div>
               <h3 className="text-sm font-display font-semibold text-slate-100">
-                Review Withdrawal #{selected.id} — {selected.username} ({formatBDT(selected.amount, true)})
+                Review Withdrawal #{selected.id} — {selected.username} ({selected.account_uid || `#${selected.user_id}`}) ·{' '}
+                {formatBDT(selected.amount, true)}
               </h3>
               <p className="text-xs font-mono text-slate-400 mt-0.5">
-                {selected.wallet_type} · {selected.payment_method_name} → {selected.destination_account}
+                {selected.payment_method_name} → {selected.destination_account} · Current Status: {selected.status}
               </p>
+              {selected.user_note && (
+                <p className="text-xs text-slate-300 mt-1">User Note: {selected.user_note}</p>
+              )}
             </div>
             <button
               type="button"
@@ -1053,42 +1189,154 @@ export const AdminWithdrawalsView: React.FC<{
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="space-y-3">
-              <label className="block text-xs text-slate-300">Admin Notes (optional)</label>
-              <input
-                type="text"
-                value={adminNotes}
-                onChange={(e) => setAdminNotes(e.target.value)}
-                placeholder="Payout batch / settlement reference"
-                className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
-              />
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {/* Column 1: Approve (PENDING -> APPROVED) */}
+            <div className="p-3.5 rounded-lg bg-[#0A0E17] border border-slate-800 space-y-3">
+              <div className="text-xs font-semibold text-blue-300">
+                Step 1: Approve Request
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Marks the request APPROVED and keeps {formatBDT(selected.amount, true)} reserved while preparing manual transfer.
+              </p>
+              <div>
+                <label className="block text-[11px] text-slate-300 mb-1">Admin Notes (optional)</label>
+                <input
+                  type="text"
+                  value={adminNotes}
+                  onChange={(e) => setAdminNotes(e.target.value)}
+                  placeholder="Payout verification notes"
+                  className="w-full bg-[#111827] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+                />
+              </div>
+              {selected.status === 'PENDING' ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleApprove(selected.id)}
+                  className="w-full py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold"
+                >
+                  Approve (Queue Payout)
+                </button>
+              ) : (
+                <div className="text-xs font-mono text-emerald-400">Already APPROVED — Ready for Mark as Paid</div>
+              )}
+            </div>
+
+            {/* Column 2: Mark as Paid (PENDING/APPROVED -> PAID) */}
+            <div className="p-3.5 rounded-lg bg-[#0A0E17] border border-emerald-800/50 space-y-3">
+              <div className="text-xs font-semibold text-emerald-300">
+                Step 2: Confirm Payout (Mark as Paid)
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-300 mb-1">
+                  Payment Transaction Reference (required)
+                </label>
+                <input
+                  type="text"
+                  value={paymentReference}
+                  onChange={(e) => setPaymentReference(e.target.value)}
+                  placeholder="e.g. BKASH-TX99281 or BANK-REF-104"
+                  className="w-full bg-[#111827] border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-300 mb-1">
+                  Payment Proof Screenshot or URL (optional)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={paymentProofUrl.startsWith('data:') ? 'Image screenshot attached' : paymentProofUrl}
+                    onChange={(e) => setPaymentProofUrl(e.target.value)}
+                    placeholder="Optional proof URL or upload image"
+                    className="flex-1 bg-[#111827] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none"
+                  />
+                  <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-blue-300 cursor-pointer shrink-0">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Upload</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleProofFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              </div>
+              <label className="flex items-start gap-2 text-[11px] text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={paymentSentConfirmed}
+                  onChange={(e) => setPaymentSentConfirmed(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  I confirm {formatBDT(selected.amount, true)} has been sent to {selected.destination_account}.
+                </span>
+              </label>
               <button
                 type="button"
-                onClick={() => handleApprove(selected.id)}
-                className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                disabled={submitting}
+                onClick={() => handleMarkPaid(selected.id)}
+                className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold"
               >
-                Approve & Debit {selected.wallet_type} Wallet
+                Mark as Paid &amp; Deduct Balance
               </button>
             </div>
 
-            <div className="space-y-3">
-              <label className="block text-xs text-slate-300">Rejection Reason (required to reject)</label>
-              <input
-                type="text"
-                value={rejectionReason}
-                onChange={(e) => setRejectionReason(e.target.value)}
-                placeholder="e.g. Unverified destination account"
-                className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
-              />
+            {/* Column 3: Reject */}
+            <div className="p-3.5 rounded-lg bg-[#0A0E17] border border-rose-900/50 space-y-3">
+              <div className="text-xs font-semibold text-rose-300">
+                Reject Request
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Releases reserved {formatBDT(selected.amount, true)} immediately back to the user&apos;s Available Withdrawal Balance.
+              </p>
+              <div>
+                <label className="block text-[11px] text-slate-300 mb-1">
+                  Rejection Reason (required)
+                </label>
+                <input
+                  type="text"
+                  value={rejectionReason}
+                  onChange={(e) => setRejectionReason(e.target.value)}
+                  placeholder="e.g. Invalid recipient number or ownership mismatch"
+                  className="w-full bg-[#111827] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
+                />
+              </div>
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => handleReject(selected.id)}
-                className="w-full py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                className="w-full py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold"
               >
-                Reject Withdrawal Request
+                Reject &amp; Release Reserved Funds
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {proofModalUrl && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="bg-[#111827] border border-slate-700 rounded-lg p-4 max-w-xl w-full space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-display font-semibold text-slate-100">
+                Withdrawal Payment Proof
+              </span>
+              <button
+                type="button"
+                onClick={() => setProofModalUrl(null)}
+                className="text-xs text-slate-400 hover:text-slate-200"
+              >
+                Close
+              </button>
+            </div>
+            <img
+              src={proofModalUrl}
+              alt="Withdrawal payout proof"
+              className="max-h-[70vh] mx-auto rounded object-contain"
+            />
           </div>
         </div>
       )}

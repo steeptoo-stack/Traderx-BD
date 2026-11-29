@@ -189,9 +189,14 @@ export function initDatabase() {
       destination_account TEXT NOT NULL,
       amount REAL NOT NULL,
       is_reserved INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+      user_note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'PAID', 'REJECTED')),
       admin_notes TEXT NOT NULL DEFAULT '',
       rejection_reason TEXT NOT NULL DEFAULT '',
+      payment_reference TEXT NOT NULL DEFAULT '',
+      payment_proof_url TEXT,
+      paid_by_admin_id INTEGER REFERENCES admin_users(id),
+      paid_at TEXT,
       reviewed_by_admin_id INTEGER REFERENCES admin_users(id),
       reviewed_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -201,6 +206,7 @@ export function initDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       wallet_type TEXT NOT NULL CHECK (wallet_type IN ('DEMO', 'REAL')),
+      adjustment_type TEXT NOT NULL DEFAULT 'ADMIN_ADJUSTMENT',
       previous_balance REAL NOT NULL,
       new_balance REAL NOT NULL,
       adjustment_amount REAL NOT NULL,
@@ -208,6 +214,34 @@ export function initDatabase() {
       admin_id INTEGER NOT NULL REFERENCES admin_users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS real_wallet_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      entry_type TEXT NOT NULL CHECK (entry_type IN (
+        'ADMIN_CREDIT',
+        'ADMIN_DEBIT',
+        'VERIFIED_DEPOSIT',
+        'WITHDRAWAL_RESERVE',
+        'WITHDRAWAL_PAID',
+        'WITHDRAWAL_REJECT_RELEASE'
+      )),
+      amount REAL NOT NULL,
+      total_before REAL NOT NULL,
+      total_after REAL NOT NULL,
+      reserved_before REAL NOT NULL,
+      reserved_after REAL NOT NULL,
+      available_before REAL NOT NULL,
+      available_after REAL NOT NULL,
+      reference_type TEXT NOT NULL DEFAULT '',
+      reference_id TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL,
+      admin_id INTEGER REFERENCES admin_users(id),
+      admin_username TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_real_wallet_ledger_user ON real_wallet_ledger(user_id, id DESC);
 
     CREATE TABLE IF NOT EXISTS assets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -440,12 +474,101 @@ function runSchemaMigrations() {
   if (!hasColumn('deposit_requests', 'sender_account')) {
     db.exec("ALTER TABLE deposit_requests ADD COLUMN sender_account TEXT NOT NULL DEFAULT ''");
   }
+  if (!hasColumn('balance_adjustments', 'adjustment_type')) {
+    db.exec("ALTER TABLE balance_adjustments ADD COLUMN adjustment_type TEXT NOT NULL DEFAULT 'ADMIN_ADJUSTMENT'");
+  }
   if (!hasColumn('withdrawal_requests', 'is_reserved')) {
     db.exec('ALTER TABLE withdrawal_requests ADD COLUMN is_reserved INTEGER NOT NULL DEFAULT 0');
   }
 
-  // Immutable Audit Triggers: Account status audit logs cannot be modified or deleted via app or SQL
+  // Safely upgrade existing withdrawal_requests table if its CHECK constraint lacks 'PAID'
+  const wrTableDef = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'withdrawal_requests'")
+    .get() as { sql?: string } | undefined;
+  if (wrTableDef?.sql && !wrTableDef.sql.includes("'PAID'")) {
+    db.pragma('foreign_keys = OFF');
+    const migrateWr = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE withdrawal_requests_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          wallet_type TEXT NOT NULL CHECK (wallet_type IN ('DEMO', 'REAL')),
+          payment_method_id INTEGER NOT NULL REFERENCES payment_methods(id),
+          payment_method_name TEXT NOT NULL,
+          destination_account TEXT NOT NULL,
+          amount REAL NOT NULL,
+          is_reserved INTEGER NOT NULL DEFAULT 0,
+          user_note TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'PAID', 'REJECTED')),
+          admin_notes TEXT NOT NULL DEFAULT '',
+          rejection_reason TEXT NOT NULL DEFAULT '',
+          payment_reference TEXT NOT NULL DEFAULT '',
+          payment_proof_url TEXT,
+          paid_by_admin_id INTEGER REFERENCES admin_users(id),
+          paid_at TEXT,
+          reviewed_by_admin_id INTEGER REFERENCES admin_users(id),
+          reviewed_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO withdrawal_requests_v2 (
+          id, user_id, wallet_type, payment_method_id, payment_method_name,
+          destination_account, amount, is_reserved, status, admin_notes,
+          rejection_reason, reviewed_by_admin_id, reviewed_at, created_at
+        )
+        SELECT id, user_id, wallet_type, payment_method_id, payment_method_name,
+               destination_account, amount, is_reserved, status, admin_notes,
+               rejection_reason, reviewed_by_admin_id, reviewed_at, created_at
+        FROM withdrawal_requests;
+        DROP TABLE withdrawal_requests;
+        ALTER TABLE withdrawal_requests_v2 RENAME TO withdrawal_requests;
+      `);
+    });
+    migrateWr();
+    db.pragma('foreign_keys = ON');
+  }
+
+  if (!hasColumn('withdrawal_requests', 'user_note')) {
+    db.exec("ALTER TABLE withdrawal_requests ADD COLUMN user_note TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn('withdrawal_requests', 'payment_reference')) {
+    db.exec("ALTER TABLE withdrawal_requests ADD COLUMN payment_reference TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn('withdrawal_requests', 'payment_proof_url')) {
+    db.exec('ALTER TABLE withdrawal_requests ADD COLUMN payment_proof_url TEXT');
+  }
+  if (!hasColumn('withdrawal_requests', 'paid_by_admin_id')) {
+    db.exec('ALTER TABLE withdrawal_requests ADD COLUMN paid_by_admin_id INTEGER REFERENCES admin_users(id)');
+  }
+  if (!hasColumn('withdrawal_requests', 'paid_at')) {
+    db.exec('ALTER TABLE withdrawal_requests ADD COLUMN paid_at TEXT');
+  }
+
+  // Immutable Audit Triggers: Account status audit logs and real wallet ledgers cannot be modified or deleted
   db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_real_wallet_ledger_no_update
+    BEFORE UPDATE ON real_wallet_ledger
+    BEGIN
+      SELECT RAISE(ABORT, 'Real wallet ledger entries are immutable and cannot be modified.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_real_wallet_ledger_no_delete
+    BEFORE DELETE ON real_wallet_ledger
+    BEGIN
+      SELECT RAISE(ABORT, 'Real wallet ledger entries are permanent and cannot be deleted.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_balance_adjustments_no_update
+    BEFORE UPDATE ON balance_adjustments
+    BEGIN
+      SELECT RAISE(ABORT, 'Balance adjustment logs are immutable and cannot be modified.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_balance_adjustments_no_delete
+    BEFORE DELETE ON balance_adjustments
+    BEGIN
+      SELECT RAISE(ABORT, 'Balance adjustment logs are permanent and cannot be deleted.');
+    END;
+
     CREATE TRIGGER IF NOT EXISTS trg_account_status_audit_no_update
     BEFORE UPDATE ON account_status_audit_logs
     BEGIN
@@ -625,6 +748,29 @@ function seedInitialData() {
       500,
       50000,
       4
+    );
+  }
+
+  // Ensure Bank Transfer channel exists for manual withdrawal payouts without altering existing payment methods
+  const hasBankMethod = db.prepare("SELECT id FROM payment_methods WHERE code = 'BANK'").get();
+  if (!hasBankMethod) {
+    db.prepare(`
+      INSERT INTO payment_methods (
+        code, name, account_label, account_value, channel_type, verification_status,
+        is_active, instructions, min_deposit, max_deposit, display_order
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'BANK',
+      'Bank Transfer',
+      'Bank Account Number',
+      'Pending Admin Setup',
+      'BANK_TRANSFER',
+      'PENDING_VERIFICATION',
+      0,
+      'Provide your Bank Name, Branch, Account Holder Name, and Bank Account Number for manual Real Wallet withdrawal payouts.',
+      500,
+      50000,
+      5
     );
   }
 

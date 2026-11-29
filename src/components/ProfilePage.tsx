@@ -14,6 +14,7 @@ interface ProfilePageProps {
   onRequireAuth: () => void;
   onRefreshUser: () => void;
   onLogout: () => void;
+  onNavigateHome?: () => void;
   onNavigateDeposit: () => void;
   onNavigateWithdraw: () => void;
   onNavigateAdmin: () => void;
@@ -21,17 +22,18 @@ interface ProfilePageProps {
 
 export const ProfilePage: React.FC<ProfilePageProps> = ({
   userSession,
-  compliance,
+  compliance: _compliance,
   onRequireAuth,
   onRefreshUser,
   onLogout,
+  onNavigateHome,
   onNavigateDeposit,
   onNavigateWithdraw,
   onNavigateAdmin,
 }) => {
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
-  const [txTab, setTxTab] = useState<'DEPOSITS' | 'WITHDRAWALS' | 'ADJUSTMENTS'>('DEPOSITS');
+  const [txTab, setTxTab] = useState<'DEPOSITS' | 'WITHDRAWALS' | 'LEDGER' | 'ADJUSTMENTS'>('LEDGER');
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -288,96 +290,136 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       </div>
 
       {/* Strictly Separated Dual Wallets */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* REAL WALLET */}
-        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
-          <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
-            <div>
-              <div className="text-xs text-emerald-400 font-medium">Real Wallet</div>
-              <div className="text-2xl font-mono font-bold tabular-nums text-slate-100 mt-1">
-                {formatBDT(userSession.realWallet.balance, true)}
+      {(() => {
+        const totalReal = Number(userSession.realWallet.balance || 0);
+        const reservedReal = Number(userSession.realWallet.locked_balance || 0);
+        const availableReal = Math.max(0, Number((totalReal - reservedReal).toFixed(2)));
+        const isRealUnlocked = userSession.realWallet.is_unlocked === 1;
+        const canWithdraw = userSession.user.permissions?.canWithdraw !== false;
+        const canDeposit = userSession.user.permissions?.canDeposit !== false;
+
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* REAL WALLET */}
+            <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+              <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
+                <div>
+                  <div className="text-xs text-emerald-400 font-medium">REAL WALLET</div>
+                  <div className="text-xs text-slate-400 mt-1">Available Withdrawal Balance</div>
+                  <div className="text-2xl font-mono font-bold tabular-nums text-emerald-400 mt-0.5">
+                    {formatBDT(availableReal, true)}
+                  </div>
+                </div>
+                <div className="text-right text-xs">
+                  <div className="text-slate-400">Wallet Status</div>
+                  <div className="mt-0.5 flex items-center justify-end gap-1 font-medium">
+                    {isRealUnlocked ? (
+                      <>
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        <span className="text-emerald-400">Unlocked</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5 text-amber-300" />
+                        <span className="text-amber-300">Locked</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] font-mono text-slate-500 mt-1">
+                    Withdraw: {canWithdraw ? 'ON' : 'OFF'} · Deposit: {canDeposit ? 'ON' : 'OFF'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div className="p-2.5 rounded-xl bg-[#0A0E17] border border-slate-800/80">
+                  <div className="text-slate-400">Total Real Balance</div>
+                  <div className="font-mono font-bold tabular-nums text-slate-100 mt-0.5">
+                    {formatBDT(totalReal, true)}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0A0E17] border border-slate-800/80">
+                  <div className="text-slate-400">Reserved Withdrawal</div>
+                  <div className="font-mono font-bold tabular-nums text-amber-300 mt-0.5">
+                    {formatBDT(reservedReal, true)}
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Available Real Balance reflects Admin Credits and verified deposits minus pending withdrawal reserves. Demo funds never transfer here.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={onNavigateDeposit}
+                  className="py-2.5 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
+                >
+                  Deposit Request
+                </button>
+                <button
+                  type="button"
+                  onClick={onNavigateWithdraw}
+                  className="py-2.5 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
+                >
+                  Withdrawal Request
+                </button>
               </div>
             </div>
-            <div className="text-right text-xs">
-              <div className="text-slate-400">Status</div>
-              <div className="mt-0.5 flex items-center gap-1 font-medium text-amber-300">
-                {userSession.realWallet.is_unlocked && compliance.realMoneyEnabled ? (
-                  <>
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-emerald-400">Unlocked</span>
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Locked</span>
-                  </>
-                )}
+
+            {/* DEMO WALLET */}
+            <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
+                  <div>
+                    <div className="text-xs text-blue-400 font-medium">DEMO WALLET (Virtual)</div>
+                    <div className="text-xs text-slate-400 mt-1">Demo Balance</div>
+                    <div className="text-2xl font-mono font-bold tabular-nums text-slate-100 mt-0.5">
+                      {formatBDT(userSession.demoAccount.balance, true)}
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-semibold text-blue-300">DEMO</span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="p-2.5 rounded-xl bg-[#0A0E17] border border-slate-800/80">
+                    <div className="text-slate-400">Demo Profit / Loss</div>
+                    <div
+                      className={`font-mono font-bold tabular-nums mt-0.5 ${
+                        userSession.demoAccount.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {userSession.demoAccount.total_pnl >= 0 ? '+' : ''}
+                      {formatBDT(userSession.demoAccount.total_pnl, true)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-[#0A0E17] border border-slate-800/80">
+                    <div className="text-slate-400">Starting Allocation</div>
+                    <div className="font-mono font-bold tabular-nums text-slate-200 mt-0.5">
+                      {formatBDT(userSession.demoAccount.total_deposited, true)}
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Virtual trading funds only. Demo funds cannot be withdrawn or transferred to Real Wallet and never affect Real balances.
+                </p>
               </div>
+
+              {onNavigateHome && (
+                <button
+                  type="button"
+                  onClick={onNavigateHome}
+                  className="w-full py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+                >
+                  Trading Access (Open Terminal)
+                </button>
+              )}
             </div>
           </div>
-
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Reserved in Pending Withdrawals</span>
-            <span className="font-mono tabular-nums text-slate-200">
-              {formatBDT(userSession.realWallet.locked_balance || 0, true)}
-            </span>
-          </div>
-
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Real balance increases only after Admin verifies your payment transaction. Demo funds never transfer here.
-          </p>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={onNavigateDeposit}
-              className="py-2.5 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
-            >
-              Deposit to Real
-            </button>
-            <button
-              type="button"
-              onClick={onNavigateWithdraw}
-              className="py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors"
-            >
-              Withdraw
-            </button>
-          </div>
-        </div>
-
-        {/* DEMO WALLET */}
-        <div className="bg-[#111827] border border-slate-800/80 rounded-2xl p-5 space-y-4">
-          <div className="flex items-start justify-between border-b border-slate-800/80 pb-3">
-            <div>
-              <div className="text-xs text-blue-400 font-medium">DEMO Account (Virtual)</div>
-              <div className="text-2xl font-mono font-bold tabular-nums text-slate-100 mt-1">
-                {formatBDT(userSession.demoAccount.balance, true)}
-              </div>
-            </div>
-            <span className="text-xs font-mono font-semibold text-blue-300">DEMO</span>
-          </div>
-
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Demo Net Profit / Loss</span>
-            <span
-              className={`font-mono tabular-nums ${
-                userSession.demoAccount.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {userSession.demoAccount.total_pnl >= 0 ? '+' : ''}
-              {formatBDT(userSession.demoAccount.total_pnl, true)}
-            </span>
-          </div>
-
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Demo funds are isolated for practice trading only. Deposits into Demo Wallet and transfers to Real Wallet are disabled.
-          </p>
-
-          <div className="text-xs text-slate-500 font-mono">
-            Starting Demo Allocation: {formatBDT(userSession.demoAccount.total_deposited, true)}
-          </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Personal Information / KYC + Change Password */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -524,11 +566,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       <div className="bg-[#111827] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-display font-semibold text-slate-100">Transaction History</h2>
-          <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-xl">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-xl">
             {(
               [
-                { key: 'DEPOSITS', label: `Deposits (${deposits.length})` },
+                {
+                  key: 'LEDGER',
+                  label: `Real Wallet Ledger (${userSession.realWalletLedger?.length || 0})`,
+                },
                 { key: 'WITHDRAWALS', label: `Withdrawals (${withdrawals.length})` },
+                { key: 'DEPOSITS', label: `Deposits (${deposits.length})` },
                 {
                   key: 'ADJUSTMENTS',
                   label: `Adjustments (${userSession.balanceAdjustments.length})`,
@@ -550,7 +596,60 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         </div>
 
         <div className="overflow-x-auto">
-          {txTab === 'DEPOSITS' ? (
+          {txTab === 'LEDGER' ? (
+            !userSession.realWalletLedger || userSession.realWalletLedger.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No Real Wallet ledger entries recorded yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800/80">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium">Type</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Available After</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Total After</th>
+                    <th className="py-2.5 px-4 font-medium">Details</th>
+                    <th className="py-2.5 px-4 font-medium">Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {userSession.realWalletLedger.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold border ${
+                            entry.entry_type === 'ADMIN_CREDIT'
+                              ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                              : entry.entry_type === 'VERIFIED_DEPOSIT'
+                              ? 'bg-blue-950/50 border-blue-700/60 text-blue-300'
+                              : entry.entry_type === 'WITHDRAWAL_PAID' || entry.entry_type === 'ADMIN_DEBIT'
+                              ? 'bg-rose-950/50 border-rose-700/60 text-rose-300'
+                              : 'bg-amber-950/40 border-amber-700/60 text-amber-300'
+                          }`}
+                        >
+                          {entry.entry_type === 'ADMIN_CREDIT' ? 'Admin Credit' : entry.entry_type}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-100 font-semibold">
+                        {formatBDT(entry.amount, true)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-400">
+                        {formatBDT(entry.available_after, true)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">
+                        {formatBDT(entry.total_after, true)}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-300">{entry.description}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
+                        {entry.created_at}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
+          ) : txTab === 'DEPOSITS' ? (
             deposits.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">No deposits recorded yet.</div>
             ) : (
@@ -605,9 +704,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <tr>
                     <th className="py-2.5 px-4 font-medium">ID</th>
                     <th className="py-2.5 px-4 font-medium">Method</th>
-                    <th className="py-2.5 px-4 font-medium">Account</th>
+                    <th className="py-2.5 px-4 font-medium">Recipient</th>
                     <th className="py-2.5 px-4 font-medium text-right">Amount</th>
                     <th className="py-2.5 px-4 font-medium">Status</th>
+                    <th className="py-2.5 px-4 font-medium">Ref / Note</th>
                     <th className="py-2.5 px-4 font-medium">Date</th>
                   </tr>
                 </thead>
@@ -622,14 +722,19 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       </td>
                       <td
                         className={`py-2.5 px-4 font-semibold ${
-                          w.status === 'APPROVED'
+                          w.status === 'PAID'
                             ? 'text-emerald-400'
+                            : w.status === 'APPROVED'
+                            ? 'text-blue-400'
                             : w.status === 'REJECTED'
                             ? 'text-rose-400'
                             : 'text-amber-400'
                         }`}
                       >
                         {w.status}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-400 font-mono">
+                        {w.payment_reference || w.rejection_reason || w.user_note || '—'}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
                         {w.created_at}

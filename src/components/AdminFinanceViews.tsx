@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
-import { Eye, Plus, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Eye, Lock, MinusCircle, Plus, PlusCircle, ShieldAlert, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { api, formatBDT } from '../api';
 import type {
+  AccountPermissions,
   BalanceAdjustment,
   DepositRequest,
   PaymentMethod,
+  RealWalletLedgerEntry,
 } from '../types';
 
 /* -------------------------------------------------------------------------- */
@@ -807,12 +809,14 @@ export const AdminQrView: React.FC<AdminQrViewProps> = ({ methods, qrCodes, onRe
 };
 
 /* -------------------------------------------------------------------------- */
-/* MANUAL BALANCE MANAGEMENT                                                  */
+/* WALLET & BALANCE MANAGEMENT (ADMIN CREDIT / DEBIT / LOCK / DEMO)           */
 /* -------------------------------------------------------------------------- */
 
 interface AdminBalanceViewProps {
   users: Array<Record<string, unknown>>;
   adjustments: BalanceAdjustment[];
+  ledger?: RealWalletLedgerEntry[];
+  isSuperAdmin?: boolean;
   onSearch: (q: string) => void;
   onRefresh: () => void;
 }
@@ -820,30 +824,175 @@ interface AdminBalanceViewProps {
 export const AdminBalanceView: React.FC<AdminBalanceViewProps> = ({
   users,
   adjustments,
+  ledger = [],
+  isSuperAdmin = false,
   onSearch,
   onRefresh,
 }) => {
   const [search, setSearch] = useState('');
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
-  const [walletType, setWalletType] = useState<'DEMO' | 'REAL'>('DEMO');
-  const [newBalance, setNewBalance] = useState('');
-  const [reason, setReason] = useState('');
+  const [actionTab, setActionTab] = useState<'CREDIT_REAL' | 'DEBIT_REAL' | 'CONTROLS' | 'DEMO'>('CREDIT_REAL');
+  const [historyTab, setHistoryTab] = useState<'REAL_LEDGER' | 'ADJUSTMENTS'>('REAL_LEDGER');
+
+  // Admin Credit / Real Debit fields
+  const [creditAmount, setCreditAmount] = useState('');
+  const [creditReason, setCreditReason] = useState('');
+  const [debitAmount, setDebitAmount] = useState('');
+  const [debitReason, setDebitReason] = useState('');
+
+  // Wallet Lock & Permissions controls
+  const [ctlUnlocked, setCtlUnlocked] = useState(false);
+  const [ctlCanWithdraw, setCtlCanWithdraw] = useState(true);
+  const [ctlCanDeposit, setCtlCanDeposit] = useState(true);
+  const [ctlReason, setCtlReason] = useState('');
+
+  // Demo Balance adjustment
+  const [demoNewBalance, setDemoNewBalance] = useState('');
+  const [demoReason, setDemoReason] = useState('');
+
+  const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const selectedUser = users.find((u) => Number(u.id) === selectedUserId) || users[0];
 
-  const handleAdjust = async (e: React.FormEvent) => {
+  useEffect(() => {
+    if (!selectedUser) return;
+    const perms = (selectedUser.permissions as AccountPermissions | undefined) || {
+      canTrade: true,
+      canDeposit: true,
+      canWithdraw: true,
+    };
+    setCtlUnlocked(Number(selectedUser.real_unlocked || 0) === 1);
+    setCtlCanWithdraw(perms.canWithdraw);
+    setCtlCanDeposit(perms.canDeposit);
+    setDemoNewBalance(String(selectedUser.demo_balance || 0));
+  }, [
+    selectedUser?.id,
+    selectedUser?.real_unlocked,
+    selectedUser?.demo_balance,
+    selectedUser?.account_permissions_json,
+  ]);
+
+  const realTotal = Number(selectedUser?.real_balance || 0);
+  const realReserved = Number(selectedUser?.real_locked_balance || 0);
+  const realAvailable = Math.max(0, Number((realTotal - realReserved).toFixed(2)));
+  const selectedPerms = (selectedUser?.permissions as AccountPermissions | undefined) || {
+    canTrade: true,
+    canDeposit: true,
+    canWithdraw: true,
+  };
+
+  const handleAdminCredit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUser) return;
     setMsg(null);
     setErr(null);
+    setSubmitting(true);
+    try {
+      const res = await api.admin.creditRealWallet({
+        userId: Number(selectedUser.id),
+        amount: Number(creditAmount),
+        creditType: 'ADMIN_CREDIT',
+        reason: creditReason.trim(),
+      });
+      const credit = res.credit as {
+        username: string;
+        amount: number;
+        totalBalance: number;
+        availableBalance: number;
+      };
+      setMsg(
+        `Added ${formatBDT(credit.amount, true)} Admin Credit to ${credit.username}'s Real Wallet. Total: ${formatBDT(
+          credit.totalBalance,
+          true
+        )} · Available Withdrawal: ${formatBDT(credit.availableBalance, true)}.`
+      );
+      setCreditAmount('');
+      setCreditReason('');
+      onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Admin Credit failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAdminDebit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    setMsg(null);
+    setErr(null);
+    setSubmitting(true);
+    try {
+      const res = await api.admin.debitRealWallet({
+        userId: Number(selectedUser.id),
+        amount: Number(debitAmount),
+        reason: debitReason.trim(),
+      });
+      const debit = res.debit as {
+        username: string;
+        amount: number;
+        totalBalance: number;
+        availableBalance: number;
+      };
+      setMsg(
+        `Debited ${formatBDT(debit.amount, true)} from ${debit.username}'s Real Wallet. Total: ${formatBDT(
+          debit.totalBalance,
+          true
+        )} · Available: ${formatBDT(debit.availableBalance, true)}.`
+      );
+      setDebitAmount('');
+      setDebitReason('');
+      onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Admin Debit failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveControls = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    setMsg(null);
+    setErr(null);
+    setSubmitting(true);
+    try {
+      await api.admin.updateWalletControls(Number(selectedUser.id), {
+        isUnlocked: ctlUnlocked,
+        canWithdraw: ctlCanWithdraw,
+        canDeposit: ctlCanDeposit,
+        reason: ctlReason.trim(),
+      });
+      setMsg(
+        `Updated Real Wallet controls for ${String(selectedUser.username)}: ${
+          ctlUnlocked ? 'UNLOCKED' : 'LOCKED'
+        }, Withdrawals=${ctlCanWithdraw ? 'Enabled' : 'Disabled'}, Deposits=${
+          ctlCanDeposit ? 'Enabled' : 'Disabled'
+        }.`
+      );
+      setCtlReason('');
+      onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to update wallet controls.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAdjustDemo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    setMsg(null);
+    setErr(null);
+    setSubmitting(true);
     try {
       const res = await api.admin.adjustBalance({
         userId: Number(selectedUser.id),
-        walletType,
-        newBalance: Number(newBalance),
-        reason,
+        walletType: 'DEMO',
+        newBalance: Number(demoNewBalance),
+        reason: demoReason.trim(),
       });
       const adj = res.adjustment as {
         username: string;
@@ -851,15 +1000,17 @@ export const AdminBalanceView: React.FC<AdminBalanceViewProps> = ({
         newBalance: number;
       };
       setMsg(
-        `Updated ${adj.username}'s ${walletType} balance from ${formatBDT(
-          adj.previousBalance
-        )} to ${formatBDT(adj.newBalance)}. Recorded in immutable audit log.`
+        `Updated ${adj.username}'s DEMO balance from ${formatBDT(
+          adj.previousBalance,
+          true
+        )} to ${formatBDT(adj.newBalance, true)}.`
       );
-      setNewBalance('');
-      setReason('');
+      setDemoReason('');
       onRefresh();
     } catch (e: unknown) {
-      setErr(e instanceof Error ? e.message : 'Balance adjustment failed.');
+      setErr(e instanceof Error ? e.message : 'Demo balance adjustment failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -867,9 +1018,11 @@ export const AdminBalanceView: React.FC<AdminBalanceViewProps> = ({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-display font-bold text-slate-100">User Balance Management</h2>
+          <h2 className="text-lg font-display font-bold text-slate-100">
+            Wallet Management (Real &amp; Demo Wallets)
+          </h2>
           <p className="text-xs text-slate-400">
-            Search users, edit Demo Wallet balances, or credit eligible Real Wallets after verified transactions. Every change is logged immutably.
+            Unlock Real Wallets, add withdrawable Admin Credit, debit Real balances, manage Demo funds, and inspect the immutable Real Wallet ledger.
           </p>
         </div>
         <div className="flex gap-2">
@@ -880,55 +1033,98 @@ export const AdminBalanceView: React.FC<AdminBalanceViewProps> = ({
               setSearch(e.target.value);
               onSearch(e.target.value);
             }}
-            placeholder="Search user ID, username, email..."
-            className="bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none w-64"
+            placeholder="Search User ID (TXBD-...), username, email..."
+            className="bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none w-72"
           />
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      {!isSuperAdmin && (
+        <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-700/50 text-xs text-amber-200 flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0 text-amber-400" />
+          <span>
+            Super Admin authorization required: Real Wallet credits, debits, and lock/permission controls can only be submitted by the verified <strong>SUPER_ADMIN</strong>.
+          </span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* User Selection Table */}
         <div className="lg:col-span-7 bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
-          <div className="overflow-x-auto max-h-[340px]">
+          <div className="overflow-x-auto max-h-[420px]">
             <table className="w-full text-left text-xs">
               <thead className="text-slate-400 border-b border-slate-800/80 sticky top-0 bg-[#111827]">
                 <tr>
-                  <th className="py-2.5 px-3 font-medium">ID</th>
-                  <th className="py-2.5 px-3 font-medium">Username</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Demo Balance</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Real Wallet</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Select</th>
+                  <th className="py-2.5 px-3 font-medium">User / UID</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Demo</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Real Total / Avail</th>
+                  <th className="py-2.5 px-3 font-medium">Wallet Controls</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Manage</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {users.map((u) => {
                   const isSel = Number(u.id) === Number(selectedUser?.id);
+                  const uTotal = Number(u.real_balance || 0);
+                  const uReserved = Number(u.real_locked_balance || 0);
+                  const uAvail = Math.max(0, uTotal - uReserved);
+                  const uUnlocked = Number(u.real_unlocked || 0) === 1;
+                  const uPerms = (u.permissions as AccountPermissions | undefined) || {
+                    canTrade: true,
+                    canDeposit: true,
+                    canWithdraw: true,
+                  };
                   return (
                     <tr key={String(u.id)} className={isSel ? 'bg-blue-950/25' : 'hover:bg-slate-800/30'}>
-                      <td className="py-2.5 px-3 font-mono text-slate-400">#{String(u.id)}</td>
                       <td className="py-2.5 px-3">
                         <div className="font-medium text-slate-100">{String(u.username)}</div>
-                        <div className="text-[11px] text-slate-500">{String(u.email)}</div>
+                        <div className="text-[11px] font-mono text-slate-400">
+                          {String(u.account_uid || `#${u.id}`)} · {String(u.status || 'ACTIVE')}
+                        </div>
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-blue-300">
                         {formatBDT(Number(u.demo_balance || 0), true)}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">
-                        {formatBDT(Number(u.real_balance || 0), true)}{' '}
-                        <span className="text-[10px] text-slate-500">
-                          {Number(u.real_unlocked) ? 'Unlocked' : 'Locked'}
-                        </span>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <div className="text-slate-100">{formatBDT(uTotal, true)}</div>
+                        <div className="text-[11px] text-emerald-400">
+                          Avail: {formatBDT(uAvail, true)}
+                          {uReserved > 0 ? ` · Res: ${formatBDT(uReserved, true)}` : ''}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                            uUnlocked ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          {uUnlocked ? (
+                            <>
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>Unlocked</span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="w-3 h-3" />
+                              <span>Locked</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          W:{uPerms.canWithdraw ? 'ON' : 'OFF'} · D:{uPerms.canDeposit ? 'ON' : 'OFF'}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-right">
                         <button
                           type="button"
                           onClick={() => {
                             setSelectedUserId(Number(u.id));
-                            setNewBalance(String(u.demo_balance || 0));
+                            setMsg(null);
+                            setErr(null);
                           }}
                           className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
                         >
-                          Edit
+                          Select
                         </button>
                       </td>
                     </tr>
@@ -939,127 +1135,417 @@ export const AdminBalanceView: React.FC<AdminBalanceViewProps> = ({
           </div>
         </div>
 
-        {/* Manual Adjustment Form */}
-        <form
-          onSubmit={handleAdjust}
-          className="lg:col-span-5 bg-[#111827] border border-slate-800/80 rounded-lg p-5 space-y-4"
-        >
-          <div className="border-b border-slate-800/80 pb-3">
-            <div className="text-xs text-slate-400">Selected User</div>
-            <div className="text-base font-display font-semibold text-slate-100 mt-0.5">
-              {selectedUser ? `${selectedUser.username} (#${selectedUser.id})` : 'No user selected'}
+        {/* Selected User Wallet Management Workspace */}
+        <div className="lg:col-span-5 bg-[#111827] border border-slate-800/80 rounded-lg p-5 space-y-4">
+          <div className="border-b border-slate-800/80 pb-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-[11px] text-slate-400">Selected Trader Account</div>
+                <div className="text-base font-display font-bold text-slate-100">
+                  {selectedUser
+                    ? `${String(selectedUser.username)} (${String(selectedUser.account_uid || `#${selectedUser.id}`)})`
+                    : 'No user selected'}
+                </div>
+              </div>
+              {selectedUser && (
+                <span
+                  className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                    Number(selectedUser.real_unlocked || 0) === 1
+                      ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                      : 'bg-amber-950/50 border-amber-700/60 text-amber-300'
+                  }`}
+                >
+                  {Number(selectedUser.real_unlocked || 0) === 1 ? 'Real Unlocked' : 'Real Locked'}
+                </span>
+              )}
             </div>
+
             {selectedUser && (
-              <div className="text-xs font-mono text-slate-400 mt-1">
-                Demo: {formatBDT(Number(selectedUser.demo_balance || 0), true)} · Real:{' '}
-                {formatBDT(Number(selectedUser.real_balance || 0), true)}
+              <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                <div className="p-2 rounded bg-[#0A0E17] border border-slate-800">
+                  <div className="text-[10px] text-slate-500">Total Real Balance</div>
+                  <div className="text-slate-100 font-bold">{formatBDT(realTotal, true)}</div>
+                </div>
+                <div className="p-2 rounded bg-[#0A0E17] border border-slate-800">
+                  <div className="text-[10px] text-slate-500">Available Withdrawal</div>
+                  <div className="text-emerald-400 font-bold">{formatBDT(realAvailable, true)}</div>
+                </div>
+                <div className="p-2 rounded bg-[#0A0E17] border border-slate-800">
+                  <div className="text-[10px] text-slate-500">Reserved Withdrawal</div>
+                  <div className="text-amber-300 font-bold">{formatBDT(realReserved, true)}</div>
+                </div>
+                <div className="p-2 rounded bg-[#0A0E17] border border-slate-800">
+                  <div className="text-[10px] text-slate-500">Demo Balance (Isolated)</div>
+                  <div className="text-blue-300 font-bold">
+                    {formatBDT(Number(selectedUser.demo_balance || 0), true)}
+                  </div>
+                </div>
               </div>
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            {(['DEMO', 'REAL'] as const).map((wt) => (
+          {/* 4 Wallet Management Action Tabs */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {(
+              [
+                { key: 'CREDIT_REAL', label: 'Add Real' },
+                { key: 'DEBIT_REAL', label: 'Debit Real' },
+                { key: 'CONTROLS', label: 'Lock / Perms' },
+                { key: 'DEMO', label: 'Demo Bal' },
+              ] as const
+            ).map((t) => (
               <button
-                key={wt}
+                key={t.key}
                 type="button"
-                onClick={() => setWalletType(wt)}
-                className={`py-2 text-xs font-medium rounded border transition-colors ${
-                  walletType === wt
-                    ? 'bg-blue-600/20 border-blue-500 text-blue-300'
-                    : 'bg-[#0A0E17] border-slate-800 text-slate-400'
+                onClick={() => {
+                  setActionTab(t.key);
+                  setErr(null);
+                }}
+                className={`py-1.5 px-2 text-[11px] font-medium rounded border transition-colors ${
+                  actionTab === t.key
+                    ? 'bg-blue-600/20 border-blue-500 text-blue-200'
+                    : 'bg-[#0A0E17] border-slate-800 text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {wt === 'DEMO' ? 'Demo Balance' : 'Eligible Real Wallet'}
+                {t.label}
               </button>
             ))}
           </div>
 
-          <div>
-            <label className="block text-xs text-slate-300 mb-1">New Balance (BDT ৳)</label>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              value={newBalance}
-              onChange={(e) => setNewBalance(e.target.value)}
-              placeholder="e.g. 15000"
-              required
-              className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
-            />
-          </div>
+          {err && (
+            <div className="p-2.5 rounded-lg bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
+              {err}
+            </div>
+          )}
+          {msg && (
+            <div className="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-800/60 text-xs text-emerald-200">
+              {msg}
+            </div>
+          )}
 
-          <div>
-            <label className="block text-xs text-slate-300 mb-1">
-              Adjustment Reason (mandatory audit note)
-            </label>
-            <input
-              type="text"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="e.g. Demo evaluation top-up for trader123"
-              required
-              className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none"
-            />
-          </div>
+          {actionTab === 'CREDIT_REAL' && (
+            <form onSubmit={handleAdminCredit} className="space-y-3">
+              <div className="p-2.5 rounded bg-[#0A0E17] border border-slate-800 text-[11px] text-slate-300">
+                Credit Type: <strong className="font-mono text-emerald-400">Admin Credit (ADMIN_CREDIT)</strong> — immediately increases Total &amp; Available Withdrawal Balance without requiring a deposit request.
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Amount to Add (BDT ৳)</label>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.01"
+                  value={creditAmount}
+                  onChange={(e) => setCreditAmount(e.target.value)}
+                  placeholder="e.g. 5000"
+                  required
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Mandatory Description / Reason
+                </label>
+                <input
+                  type="text"
+                  value={creditReason}
+                  onChange={(e) => setCreditReason(e.target.value)}
+                  placeholder="e.g. Owner capital allocation / Verified off-chain settlement"
+                  required
+                  minLength={3}
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!selectedUser || !isSuperAdmin || submitting}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-semibold"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                <span>{submitting ? 'Crediting...' : 'Confirm Admin Credit'}</span>
+              </button>
+            </form>
+          )}
 
-          {err && <p className="text-xs text-rose-400">{err}</p>}
-          {msg && <p className="text-xs text-emerald-400">{msg}</p>}
+          {actionTab === 'DEBIT_REAL' && (
+            <form onSubmit={handleAdminDebit} className="space-y-3">
+              <div className="p-2.5 rounded bg-[#0A0E17] border border-slate-800 text-[11px] text-slate-300">
+                Max debitable Available Balance:{' '}
+                <strong className="font-mono text-slate-100">{formatBDT(realAvailable, true)}</strong>{' '}
+                (reserved withdrawal funds cannot be debited).
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Amount to Debit (BDT ৳)</label>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.01"
+                  max={realAvailable || undefined}
+                  value={debitAmount}
+                  onChange={(e) => setDebitAmount(e.target.value)}
+                  placeholder="e.g. 500"
+                  required
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Mandatory Reason (Audit Log)
+                </label>
+                <input
+                  type="text"
+                  value={debitReason}
+                  onChange={(e) => setDebitReason(e.target.value)}
+                  placeholder="e.g. Manual adjustment / Reversal"
+                  required
+                  minLength={3}
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!selectedUser || !isSuperAdmin || submitting}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-white text-xs font-semibold"
+              >
+                <MinusCircle className="w-3.5 h-3.5" />
+                <span>{submitting ? 'Debiting...' : 'Confirm Real Wallet Debit'}</span>
+              </button>
+            </form>
+          )}
 
-          <button
-            type="submit"
-            disabled={!selectedUser}
-            className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold"
-          >
-            Save Balance Change
-          </button>
-        </form>
+          {actionTab === 'CONTROLS' && (
+            <form onSubmit={handleSaveControls} className="space-y-3">
+              <div className="space-y-2 p-3 rounded-lg bg-[#0A0E17] border border-slate-800 text-xs">
+                <label className="flex items-center justify-between gap-2 text-slate-200 cursor-pointer">
+                  <span>Unlock Real Wallet (Withdrawals &amp; Verified Balances)</span>
+                  <input
+                    type="checkbox"
+                    checked={ctlUnlocked}
+                    onChange={(e) => setCtlUnlocked(e.target.checked)}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 text-slate-200 cursor-pointer">
+                  <span>Enable Withdrawals</span>
+                  <input
+                    type="checkbox"
+                    checked={ctlCanWithdraw}
+                    onChange={(e) => setCtlCanWithdraw(e.target.checked)}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 text-slate-200 cursor-pointer">
+                  <span>Enable Deposit Requests</span>
+                  <input
+                    type="checkbox"
+                    checked={ctlCanDeposit}
+                    onChange={(e) => setCtlCanDeposit(e.target.checked)}
+                  />
+                </label>
+                <div className="text-[10.5px] text-slate-500 pt-1 border-t border-slate-800/80">
+                  Current: {selectedPerms.canWithdraw ? 'Withdrawals Enabled' : 'Withdrawals Disabled'} ·{' '}
+                  {selectedPerms.canDeposit ? 'Deposits Enabled' : 'Deposits Disabled'}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Control Update Reason (mandatory)
+                </label>
+                <input
+                  type="text"
+                  value={ctlReason}
+                  onChange={(e) => setCtlReason(e.target.value)}
+                  placeholder="e.g. Owner authorized Real Wallet unlock & withdrawal access"
+                  required
+                  minLength={3}
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!selectedUser || !isSuperAdmin || submitting}
+                className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-xs font-semibold"
+              >
+                {submitting ? 'Saving Controls...' : 'Save Wallet Controls'}
+              </button>
+            </form>
+          )}
+
+          {actionTab === 'DEMO' && (
+            <form onSubmit={handleAdjustDemo} className="space-y-3">
+              <div className="p-2.5 rounded bg-[#0A0E17] border border-slate-800 text-[11px] text-slate-300">
+                Demo Wallet is strictly isolated virtual funds and never affects Real Wallet balances or withdrawals.
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">New Demo Balance (BDT ৳)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={demoNewBalance}
+                  onChange={(e) => setDemoNewBalance(e.target.value)}
+                  required
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Adjustment Reason</label>
+                <input
+                  type="text"
+                  value={demoReason}
+                  onChange={(e) => setDemoReason(e.target.value)}
+                  placeholder="e.g. Reset demo virtual trading balance"
+                  required
+                  minLength={3}
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!selectedUser || submitting}
+                className="w-full py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-white text-xs font-semibold"
+              >
+                {submitting ? 'Updating Demo...' : 'Save Demo Balance'}
+              </button>
+            </form>
+          )}
+        </div>
       </div>
 
-      {/* Immutable Balance Adjustment History */}
+      {/* Immutable Ledgers */}
       <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800/80 text-xs font-display font-semibold text-slate-100">
-          Immutable Balance Adjustment Log
+        <div className="px-4 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-display font-semibold text-slate-100">
+            Immutable Financial Ledger &amp; Audit History
+          </span>
+          <div className="flex items-center gap-1 p-1 bg-[#0A0E17] border border-slate-800 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setHistoryTab('REAL_LEDGER')}
+              className={`px-2.5 py-1 text-[11px] rounded ${
+                historyTab === 'REAL_LEDGER' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Real Wallet Ledger ({ledger.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setHistoryTab('ADJUSTMENTS')}
+              className={`px-2.5 py-1 text-[11px] rounded ${
+                historyTab === 'ADJUSTMENTS' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Balance Adjustments ({adjustments.length})
+            </button>
+          </div>
         </div>
+
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="text-slate-400 border-b border-slate-800/80">
-              <tr>
-                <th className="py-2.5 px-3 font-medium">Timestamp</th>
-                <th className="py-2.5 px-3 font-medium">User</th>
-                <th className="py-2.5 px-3 font-medium">Wallet</th>
-                <th className="py-2.5 px-3 font-medium text-right">Previous</th>
-                <th className="py-2.5 px-3 font-medium text-right">New</th>
-                <th className="py-2.5 px-3 font-medium text-right">Delta</th>
-                <th className="py-2.5 px-3 font-medium">Admin</th>
-                <th className="py-2.5 px-3 font-medium">Reason</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60">
-              {adjustments.map((adj) => (
-                <tr key={adj.id}>
-                  <td className="py-2 px-3 font-mono text-slate-400">{adj.created_at}</td>
-                  <td className="py-2 px-3 text-slate-200">{adj.username}</td>
-                  <td className="py-2 px-3 text-slate-300">{adj.wallet_type}</td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
-                    {formatBDT(adj.previous_balance, true)}
-                  </td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-100">
-                    {formatBDT(adj.new_balance, true)}
-                  </td>
-                  <td
-                    className={`py-2 px-3 text-right font-mono tabular-nums ${
-                      adj.adjustment_amount >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {adj.adjustment_amount >= 0 ? '+' : ''}
-                    {formatBDT(adj.adjustment_amount, true)}
-                  </td>
-                  <td className="py-2 px-3 font-mono text-slate-300">{adj.admin_username}</td>
-                  <td className="py-2 px-3 text-slate-300">{adj.reason}</td>
+          {historyTab === 'REAL_LEDGER' ? (
+            ledger.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No Real Wallet ledger entries recorded yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800/80">
+                  <tr>
+                    <th className="py-2.5 px-3 font-medium">Timestamp</th>
+                    <th className="py-2.5 px-3 font-medium">User</th>
+                    <th className="py-2.5 px-3 font-medium">Entry Type</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Total (Before → After)</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Available (Before → After)</th>
+                    <th className="py-2.5 px-3 font-medium">Admin</th>
+                    <th className="py-2.5 px-3 font-medium">Description</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {ledger.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="py-2 px-3 font-mono text-slate-400 whitespace-nowrap">
+                        {entry.created_at}
+                      </td>
+                      <td className="py-2 px-3 text-slate-200">
+                        <div>{entry.username || `#${entry.user_id}`}</div>
+                        {entry.account_uid && (
+                          <div className="text-[10px] font-mono text-slate-500">{entry.account_uid}</div>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold border ${
+                            entry.entry_type === 'ADMIN_CREDIT'
+                              ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                              : entry.entry_type === 'VERIFIED_DEPOSIT'
+                              ? 'bg-blue-950/50 border-blue-700/60 text-blue-300'
+                              : entry.entry_type === 'WITHDRAWAL_PAID' || entry.entry_type === 'ADMIN_DEBIT'
+                              ? 'bg-rose-950/50 border-rose-700/60 text-rose-300'
+                              : 'bg-amber-950/40 border-amber-700/60 text-amber-300'
+                          }`}
+                        >
+                          {entry.entry_type}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-100 font-semibold">
+                        {formatBDT(entry.amount, true)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                        {formatBDT(entry.total_before, true)} → {formatBDT(entry.total_after, true)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-300">
+                        {formatBDT(entry.available_before, true)} → {formatBDT(entry.available_after, true)}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-400">
+                        {entry.admin_username || 'SYSTEM'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">{entry.description}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-400 border-b border-slate-800/80">
+                <tr>
+                  <th className="py-2.5 px-3 font-medium">Timestamp</th>
+                  <th className="py-2.5 px-3 font-medium">User</th>
+                  <th className="py-2.5 px-3 font-medium">Wallet / Type</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Previous</th>
+                  <th className="py-2.5 px-3 font-medium text-right">New</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Delta</th>
+                  <th className="py-2.5 px-3 font-medium">Admin</th>
+                  <th className="py-2.5 px-3 font-medium">Reason</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {adjustments.map((adj) => (
+                  <tr key={adj.id}>
+                    <td className="py-2 px-3 font-mono text-slate-400">{adj.created_at}</td>
+                    <td className="py-2 px-3 text-slate-200">{adj.username}</td>
+                    <td className="py-2 px-3 text-slate-300">
+                      {adj.wallet_type}
+                      {adj.adjustment_type ? ` · ${adj.adjustment_type}` : ''}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
+                      {formatBDT(adj.previous_balance, true)}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-100">
+                      {formatBDT(adj.new_balance, true)}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right font-mono tabular-nums ${
+                        adj.adjustment_amount >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {adj.adjustment_amount >= 0 ? '+' : ''}
+                      {formatBDT(adj.adjustment_amount, true)}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-slate-300">{adj.admin_username}</td>
+                    <td className="py-2 px-3 text-slate-300">{adj.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

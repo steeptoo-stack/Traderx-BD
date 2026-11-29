@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Award, HelpCircle, Home, Lock, MessageSquare, User } from 'lucide-react';
+import { Award, HelpCircle, Home, Lock, MessageSquare, ShieldCheck, User } from 'lucide-react';
 import { api, formatBDT, getUserToken, getWebSocketUrl, setUserToken } from './api';
 import {
   aggregateCandlesByInterval,
@@ -477,16 +477,27 @@ export default function App() {
                 onClick={() => setWalletMode('REAL')}
                 className={`px-1.5 sm:px-2.5 py-0.5 sm:py-1 min-h-[30px] sm:min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
                   walletMode === 'REAL'
-                    ? 'bg-slate-800 text-amber-300'
+                    ? userSession.realWallet.is_unlocked === 1
+                      ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-800 text-amber-300'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <div className="flex items-center gap-0.5 text-[8px] sm:text-[8.5px] font-semibold uppercase tracking-wider leading-none">
-                  <Lock className="w-2.5 h-2.5" />
+                  {userSession.realWallet.is_unlocked === 1 ? (
+                    <ShieldCheck className="w-2.5 h-2.5 text-emerald-400" />
+                  ) : (
+                    <Lock className="w-2.5 h-2.5" />
+                  )}
                   <span>REAL</span>
                 </div>
                 <div className="text-[10px] sm:text-[11px] font-mono font-bold tabular-nums leading-tight mt-0.5 whitespace-nowrap">
-                  {formatBDT(userSession.realWallet.balance)}
+                  {formatBDT(
+                    Math.max(
+                      0,
+                      userSession.realWallet.balance - (userSession.realWallet.locked_balance || 0)
+                    )
+                  )}
                 </div>
               </button>
             </div>
@@ -556,6 +567,7 @@ export default function App() {
             onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}
             onLogout={handleLogout}
+            onNavigateHome={() => navigateTab('HOME')}
             onNavigateDeposit={() => navigateTab('DEPOSIT')}
             onNavigateWithdraw={() => navigateTab('WITHDRAW')}
             onNavigateAdmin={() => navigateTab('ADMIN')}

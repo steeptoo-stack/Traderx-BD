@@ -514,7 +514,11 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           {/* Alerts */}
           {walletMode === 'REAL' && !compliance.realTradingEnabled && (
             <div className="p-1.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[10.5px] text-amber-200 flex items-center justify-between gap-2">
-              <span className="truncate">Real Wallet locked pending KYC/regulatory setup.</span>
+              <span className="truncate">
+                {userSession?.realWallet.is_unlocked === 1
+                  ? 'Real Wallet is unlocked for withdrawals; live trade execution is reserved for Demo.'
+                  : 'Real Wallet locked pending admin unlock.'}
+              </span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"

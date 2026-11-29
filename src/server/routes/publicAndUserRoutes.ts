@@ -596,13 +596,48 @@ publicAndUserRouter.get('/auth/me', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
   const profile = db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(userId);
   const demoAccount = db.prepare('SELECT * FROM demo_accounts WHERE user_id = ?').get(userId);
-  const realWallet = db.prepare('SELECT * FROM wallets WHERE user_id = ?').get(userId);
+  const rawWallet = db.prepare('SELECT * FROM wallets WHERE user_id = ?').get(userId) as
+    | {
+        id: number;
+        user_id: number;
+        currency: string;
+        balance: number;
+        locked_balance: number;
+        is_unlocked: number;
+        compliance_approved: number;
+        updated_at: string;
+      }
+    | undefined;
+
+  const realWallet = rawWallet
+    ? {
+        ...rawWallet,
+        total_balance: Number(rawWallet.balance.toFixed(2)),
+        reserved_balance: Number((rawWallet.locked_balance || 0).toFixed(2)),
+        available_balance: Number(
+          Math.max(0, rawWallet.balance - (rawWallet.locked_balance || 0)).toFixed(2)
+        ),
+      }
+    : null;
+
   const balanceAdjustments = db
     .prepare(`
-      SELECT ba.id, ba.wallet_type, ba.previous_balance, ba.new_balance, ba.adjustment_amount, ba.reason, ba.created_at
+      SELECT ba.id, ba.wallet_type, ba.adjustment_type, ba.previous_balance, ba.new_balance,
+             ba.adjustment_amount, ba.reason, ba.created_at
       FROM balance_adjustments ba
       WHERE ba.user_id = ?
-      ORDER BY ba.id DESC LIMIT 25
+      ORDER BY ba.id DESC LIMIT 30
+    `)
+    .all(userId);
+
+  const realWalletLedger = db
+    .prepare(`
+      SELECT id, user_id, entry_type, amount, total_before, total_after,
+             reserved_before, reserved_after, available_before, available_after,
+             reference_type, reference_id, description, admin_username, created_at
+      FROM real_wallet_ledger
+      WHERE user_id = ?
+      ORDER BY id DESC LIMIT 50
     `)
     .all(userId);
 
@@ -612,7 +647,22 @@ publicAndUserRouter.get('/auth/me', requireUser, (req: AuthedRequest, res) => {
     demoAccount,
     realWallet,
     balanceAdjustments,
+    realWalletLedger,
   });
+});
+
+publicAndUserRouter.get('/user/wallet-ledger', requireUser, (req: AuthedRequest, res) => {
+  const ledger = db
+    .prepare(`
+      SELECT id, user_id, entry_type, amount, total_before, total_after,
+             reserved_before, reserved_after, available_before, available_after,
+             reference_type, reference_id, description, admin_username, created_at
+      FROM real_wallet_ledger
+      WHERE user_id = ?
+      ORDER BY id DESC LIMIT 100
+    `)
+    .all(req.user!.id);
+  res.json({ ledger });
 });
 
 publicAndUserRouter.put('/user/profile', requireUser, (req: AuthedRequest, res) => {
@@ -1121,93 +1171,155 @@ publicAndUserRouter.get('/deposits', requireUser, (req: AuthedRequest, res) => {
 
 publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  if (!req.user!.permissions.canWithdraw) {
-    res.status(403).json({ error: 'Withdrawals have been restricted on this account by the Super Admin.' });
-    return;
-  }
-  const { walletType, paymentMethodId, destinationAccount, amount } = req.body ?? {};
+  const { walletType, paymentMethodId, paymentMethod, destinationAccount, amount, note } = req.body ?? {};
 
+  // Strictly block Demo Wallet withdrawals and cross-wallet transfers
   if (walletType && walletType !== 'REAL') {
-    res.status(400).json({ error: 'Withdrawals are only supported from your verified Real Wallet.' });
+    res.status(400).json({
+      error: 'Demo Wallet funds are virtual for practice trading only and cannot be withdrawn or transferred to Real Wallet.',
+    });
     return;
   }
 
-  const realMoneyEnabled = getSetting('real_money_enabled', 'false') === 'true';
+  if (!req.user!.permissions.canWithdraw) {
+    res.status(403).json({ error: 'Withdrawals are disabled on this account by the administrator.' });
+    return;
+  }
+
   const realWallet = db.prepare('SELECT * FROM wallets WHERE user_id = ?').get(userId) as
-    | { balance: number; is_unlocked: number; compliance_approved: number }
+    | { id: number; balance: number; locked_balance: number; is_unlocked: number }
     | undefined;
 
-  if (!realMoneyEnabled || !realWallet || !realWallet.is_unlocked || !realWallet.compliance_approved) {
+  if (!realWallet || realWallet.is_unlocked !== 1) {
     res.status(403).json({
-      error:
-        'Real-money withdrawals remain locked until regulatory authorization, KYC verification, and Real Wallet activation are complete.',
+      error: 'Your Real Wallet is currently locked. Contact the administrator to unlock Real Wallet withdrawals.',
     });
     return;
   }
 
   const parsedAmount = Number(amount);
-  const minDeposit = getNumericSetting('min_deposit', 500);
-  if (!Number.isFinite(parsedAmount) || parsedAmount < minDeposit) {
+  const minWithdrawal = getNumericSetting('min_deposit', 500);
+  if (!Number.isFinite(parsedAmount) || parsedAmount < minWithdrawal) {
     res.status(400).json({
-      error: `Minimum withdrawal request is ৳${minDeposit.toLocaleString('en-BD')}.`,
+      error: `Minimum withdrawal request is ৳${minWithdrawal.toLocaleString('en-BD')}.`,
     });
     return;
   }
+  const cleanAmount = Number(parsedAmount.toFixed(2));
 
-  if (typeof destinationAccount !== 'string' || destinationAccount.trim().length < 5 || destinationAccount.trim().length > 80) {
-    res.status(400).json({ error: 'Valid receiving account number / wallet address is required.' });
+  if (
+    typeof destinationAccount !== 'string' ||
+    destinationAccount.trim().length < 5 ||
+    destinationAccount.trim().length > 160
+  ) {
+    res.status(400).json({ error: 'Valid recipient account details are required (5–160 characters).' });
     return;
   }
+  const cleanDestination = destinationAccount.trim();
+  const cleanNote = typeof note === 'string' ? note.trim().slice(0, 240) : '';
 
-  const method = db
-    .prepare('SELECT id, name FROM payment_methods WHERE id = ?')
-    .get(Number(paymentMethodId)) as { id: number; name: string } | undefined;
+  let method: { id: number; name: string } | undefined;
+  if (paymentMethodId !== undefined && paymentMethodId !== null && Number(paymentMethodId) > 0) {
+    method = db
+      .prepare('SELECT id, name FROM payment_methods WHERE id = ?')
+      .get(Number(paymentMethodId)) as { id: number; name: string } | undefined;
+  } else if (typeof paymentMethod === 'string' && paymentMethod.trim()) {
+    const cleanMethod = paymentMethod.trim();
+    method = db
+      .prepare(
+        'SELECT id, name FROM payment_methods WHERE lower(code) = lower(?) OR lower(name) = lower(?) OR lower(name) LIKE lower(?) LIMIT 1'
+      )
+      .get(cleanMethod, cleanMethod, `%${cleanMethod}%`) as { id: number; name: string } | undefined;
+  }
+
   if (!method) {
-    res.status(404).json({ error: 'Payment method not found.' });
+    res.status(404).json({ error: 'Selected withdrawal payment method is not supported.' });
     return;
   }
 
   try {
     let withdrawalId = 0;
+    let totalAfter = 0;
+    let reservedAfter = 0;
+    let availableAfter = 0;
+
     const tx = db.transaction(() => {
-      // Atomic balance reservation prevents double-spending on concurrent requests
+      const current = db
+        .prepare('SELECT balance, locked_balance, is_unlocked FROM wallets WHERE user_id = ?')
+        .get(userId) as { balance: number; locked_balance: number; is_unlocked: number } | undefined;
+
+      if (!current || current.is_unlocked !== 1) {
+        throw new Error('WALLET_LOCKED');
+      }
+
+      const totalBefore = Number(current.balance.toFixed(2));
+      const reservedBefore = Number((current.locked_balance || 0).toFixed(2));
+      const availableBefore = Number(Math.max(0, totalBefore - reservedBefore).toFixed(2));
+
+      if (availableBefore < cleanAmount) {
+        throw new Error('INSUFFICIENT_BALANCE');
+      }
+
+      // Reserve requested withdrawal amount from Available Balance while keeping Total Real Balance intact until paid
       const reserve = db
         .prepare(`
           UPDATE wallets
-          SET balance = ROUND(balance - ?, 2),
-              locked_balance = ROUND(locked_balance + ?, 2),
+          SET locked_balance = ROUND(locked_balance + ?, 2),
               updated_at = datetime('now')
-          WHERE user_id = ? AND is_unlocked = 1 AND compliance_approved = 1 AND balance >= ?
+          WHERE user_id = ? AND is_unlocked = 1 AND ROUND(balance - locked_balance, 2) >= ?
         `)
-        .run(parsedAmount, parsedAmount, userId, parsedAmount);
+        .run(cleanAmount, userId, cleanAmount);
 
       if (reserve.changes !== 1) {
         throw new Error('INSUFFICIENT_BALANCE');
       }
 
+      totalAfter = totalBefore;
+      reservedAfter = Number((reservedBefore + cleanAmount).toFixed(2));
+      availableAfter = Number(Math.max(0, totalAfter - reservedAfter).toFixed(2));
+
       const ins = db
         .prepare(`
           INSERT INTO withdrawal_requests (
             user_id, wallet_type, payment_method_id, payment_method_name,
-            destination_account, amount, is_reserved, status
-          ) VALUES (?, 'REAL', ?, ?, ?, ?, 1, 'PENDING')
+            destination_account, amount, is_reserved, user_note, status
+          ) VALUES (?, 'REAL', ?, ?, ?, ?, 1, ?, 'PENDING')
         `)
-        .run(userId, method.id, method.name, destinationAccount.trim(), parsedAmount);
+        .run(userId, method.id, method.name, cleanDestination, cleanAmount, cleanNote);
       withdrawalId = Number(ins.lastInsertRowid);
 
       db.prepare(`
-        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
-        VALUES ('USER', ?, 'WITHDRAWAL_SUBMITTED', 'Withdrawal Request Queued', ?)
+        INSERT INTO real_wallet_ledger (
+          user_id, entry_type, amount, total_before, total_after,
+          reserved_before, reserved_after, available_before, available_after,
+          reference_type, reference_id, description
+        ) VALUES (?, 'WITHDRAWAL_RESERVE', ?, ?, ?, ?, ?, ?, ?, 'withdrawal_requests', ?, ?)
       `).run(
         userId,
-        `Withdrawal #${withdrawalId} for ৳${parsedAmount.toLocaleString('en-BD')} to ${method.name} (${destinationAccount.trim()}) is PENDING. Funds have been safely reserved.`
+        cleanAmount,
+        totalBefore,
+        totalAfter,
+        reservedBefore,
+        reservedAfter,
+        availableBefore,
+        availableAfter,
+        String(withdrawalId),
+        `Withdrawal #${withdrawalId} requested via ${method.name} (${cleanDestination}) — funds reserved pending Admin review`
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'WITHDRAWAL_SUBMITTED', 'Withdrawal Request Submitted', ?)
+      `).run(
+        userId,
+        `Withdrawal #${withdrawalId} for ৳${cleanAmount.toLocaleString('en-BD')} to ${method.name} (${cleanDestination}) is PENDING. Reserved Balance: ৳${reservedAfter.toLocaleString('en-BD')}.`
       );
 
       db.prepare(`
         INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
         VALUES ('ADMIN', 0, 'NEW_WITHDRAWAL', 'New Withdrawal Request', ?)
       `).run(
-        `${req.user!.username} (${req.user!.account_uid}) requested a REAL withdrawal of ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (${destinationAccount.trim()}).`
+        `${req.user!.username} (${req.user!.account_uid}) requested a REAL withdrawal #${withdrawalId} of ৳${cleanAmount.toLocaleString('en-BD')} via ${method.name} (${cleanDestination}).`
       );
     });
     tx();
@@ -1215,9 +1327,18 @@ publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) 
     res.status(201).json({
       ok: true,
       withdrawalId,
-      message: 'Withdrawal request submitted. Amount reserved safely pending Admin Review.',
+      walletSummary: {
+        totalBalance: totalAfter,
+        reservedBalance: reservedAfter,
+        availableBalance: availableAfter,
+      },
+      message: 'Withdrawal request submitted. Amount reserved pending manual Admin review and payout.',
     });
   } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'WALLET_LOCKED') {
+      res.status(403).json({ error: 'Real Wallet is locked.' });
+      return;
+    }
     if (err instanceof Error && err.message === 'INSUFFICIENT_BALANCE') {
       res.status(400).json({ error: 'Insufficient available Real Wallet balance for this withdrawal.' });
       return;
@@ -1228,7 +1349,7 @@ publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) 
 
 publicAndUserRouter.get('/withdrawals', requireUser, (req: AuthedRequest, res) => {
   const rows = db
-    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY id DESC LIMIT 30')
+    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY id DESC LIMIT 40')
     .all(req.user!.id);
   res.json({ withdrawals: rows });
 });

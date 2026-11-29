@@ -27,6 +27,7 @@ import type {
   BalanceAdjustment,
   DepositRequest,
   PaymentMethod,
+  RealWalletLedgerEntry,
   SupportTicket,
   TradePosition,
   UserSummaryMetrics,
@@ -72,7 +73,7 @@ const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: React.Component
   { key: 'DEPOSITS', label: 'Deposit Requests', icon: CheckCircle2 },
   { key: 'PAYMENT_METHODS', label: 'Payment Methods', icon: CreditCard },
   { key: 'QR_CODES', label: 'QR Code Management', icon: QrCode },
-  { key: 'BALANCE_MANAGEMENT', label: 'Balance Management', icon: Wallet },
+  { key: 'BALANCE_MANAGEMENT', label: 'Wallet Management', icon: Wallet },
   { key: 'WITHDRAWALS', label: 'Withdrawal Requests', icon: Scale },
   { key: 'TRADING_HISTORY', label: 'Trading History', icon: Activity },
   { key: 'KYC', label: 'Account Verification', icon: ShieldCheck },
@@ -111,6 +112,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
     }>
   >([]);
   const [adjustments, setAdjustments] = useState<BalanceAdjustment[]>([]);
+  const [walletLedger, setWalletLedger] = useState<RealWalletLedgerEntry[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [trades, setTrades] = useState<TradePosition[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
@@ -146,13 +148,15 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         setPaymentMethods(res.methods);
         setQrCodes(res.qrCodes);
       } else if (sec === 'BALANCE_MANAGEMENT') {
-        const [uRes, bRes] = await Promise.all([
+        const [uRes, bRes, lRes] = await Promise.all([
           api.admin.getUsers(),
           api.admin.getBalanceHistory(),
+          api.admin.getWalletLedger(),
         ]);
         setUsers(uRes.users);
         setUserSummary(uRes.summary ?? null);
         setAdjustments(bRes.adjustments);
+        setWalletLedger(lRes.ledger);
       } else if (sec === 'WITHDRAWALS') {
         const res = await api.admin.getWithdrawals();
         setWithdrawals(res.withdrawals);
@@ -475,6 +479,8 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
           <AdminBalanceView
             users={users}
             adjustments={adjustments}
+            ledger={walletLedger}
+            isSuperAdmin={adminUser.roleName === 'SUPER_ADMIN'}
             onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
             onRefresh={() => loadSectionData('BALANCE_MANAGEMENT')}
           />

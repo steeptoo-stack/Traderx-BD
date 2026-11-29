@@ -243,17 +243,30 @@ export const api = {
       request<{ deposits: import('./types').DepositRequest[] }>('/api/deposits', {}, 'user'),
     submitWithdrawal: (body: {
       walletType: 'REAL';
-      paymentMethodId: number;
+      paymentMethodId?: number;
+      paymentMethod?: string;
       destinationAccount: string;
       amount: number;
+      note?: string;
     }) =>
-      request<{ ok: boolean; withdrawalId?: number; message: string }>(
+      request<{
+        ok: boolean;
+        withdrawalId?: number;
+        walletSummary?: {
+          totalBalance: number;
+          reservedBalance: number;
+          availableBalance: number;
+        };
+        message: string;
+      }>(
         '/api/withdrawals',
         { method: 'POST', body: JSON.stringify(body) },
         'user'
       ),
     getWithdrawals: () =>
       request<{ withdrawals: import('./types').WithdrawalRequest[] }>('/api/withdrawals', {}, 'user'),
+    getWalletLedger: () =>
+      request<{ ledger: import('./types').RealWalletLedgerEntry[] }>('/api/user/wallet-ledger', {}, 'user'),
   },
   admin: {
     authStatus: () =>
@@ -328,6 +341,7 @@ export const api = {
         user: Record<string, unknown>;
         statusHistory: import('./types').AccountStatusAuditLog[];
         balanceAdjustments: Array<Record<string, unknown>>;
+        realWalletLedger?: import('./types').RealWalletLedgerEntry[];
         recentTrades: import('./types').TradePosition[];
         recentDeposits: import('./types').DepositRequest[];
         recentWithdrawals: import('./types').WithdrawalRequest[];
@@ -413,6 +427,43 @@ export const api = {
       ),
     deleteQrCode: (id: number) =>
       request<{ ok: boolean }>(`/api/admin/qr-codes/${id}`, { method: 'DELETE' }, 'admin'),
+    updateWalletControls: (
+      userId: number,
+      body: {
+        isUnlocked?: boolean;
+        canWithdraw?: boolean;
+        canDeposit?: boolean;
+        reason: string;
+      }
+    ) =>
+      request<{ ok: boolean; controls: Record<string, unknown> }>(
+        `/api/admin/wallets/${userId}/controls`,
+        { method: 'PATCH', body: JSON.stringify(body) },
+        'admin'
+      ),
+    creditRealWallet: (body: {
+      userId: number;
+      amount: number;
+      creditType: 'ADMIN_CREDIT';
+      reason: string;
+    }) =>
+      request<{ ok: boolean; credit: Record<string, unknown> }>(
+        '/api/admin/wallets/credit',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    debitRealWallet: (body: { userId: number; amount: number; reason: string }) =>
+      request<{ ok: boolean; debit: Record<string, unknown> }>(
+        '/api/admin/wallets/debit',
+        { method: 'POST', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getWalletLedger: (userId?: number) =>
+      request<{ ledger: import('./types').RealWalletLedgerEntry[] }>(
+        userId ? `/api/admin/wallets/ledger?userId=${encodeURIComponent(String(userId))}` : '/api/admin/wallets/ledger',
+        {},
+        'admin'
+      ),
     adjustBalance: (body: {
       userId: number;
       walletType: 'DEMO' | 'REAL';
@@ -440,6 +491,20 @@ export const api = {
       request<{ ok: boolean }>(
         `/api/admin/withdrawals/${id}/approve`,
         { method: 'POST', body: JSON.stringify({ adminNotes }) },
+        'admin'
+      ),
+    markWithdrawalPaid: (
+      id: number,
+      body: {
+        paymentSentConfirmed: boolean;
+        paymentReference: string;
+        paymentProofUrl?: string | null;
+        adminNotes?: string;
+      }
+    ) =>
+      request<{ ok: boolean; payout: Record<string, unknown> }>(
+        `/api/admin/withdrawals/${id}/mark-paid`,
+        { method: 'POST', body: JSON.stringify(body) },
         'admin'
       ),
     rejectWithdrawal: (id: number, rejectionReason: string) =>
