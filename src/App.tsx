@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Award, HelpCircle, Home, MessageSquare, User } from 'lucide-react';
-import { api, getUserToken, getWebSocketUrl, setUserToken } from './api';
+import { Award, HelpCircle, Home, Lock, MessageSquare, User } from 'lucide-react';
+import { api, formatBDT, getUserToken, getWebSocketUrl, setUserToken } from './api';
 import {
   aggregateCandlesByInterval,
   DEFAULT_CANDLE_TIMEFRAME,
@@ -65,6 +65,7 @@ export default function App() {
   );
   const [candlesByKey, setCandlesByKey] = useState<Record<string, CandleSeriesState>>({});
   const [userSession, setUserSession] = useState<UserSessionData | null>(null);
+  const [walletMode, setWalletMode] = useState<'DEMO' | 'REAL'>('DEMO');
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getUserToken()));
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
@@ -409,14 +410,14 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0A0E17] text-slate-100 flex flex-col">
-      {/* Compact 3-Zone Top Header Bar (44px mobile / 52px desktop) */}
+      {/* Compact 3-Zone Top Header Bar with Brand, Wallet Selector & Deposit */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0D1320]/95 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-11 sm:h-[52px] flex items-center justify-between gap-3">
+        <div className="max-w-[1440px] mx-auto px-2.5 sm:px-6 h-12 sm:h-[52px] flex items-center justify-between gap-2">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
             onClick={() => navigateTab('HOME')}
-            className="text-sm sm:text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-xs sm:text-base font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
           >
             TRADERX BD
           </button>
@@ -447,12 +448,53 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Primary Action */}
-          <div className="shrink-0">
+          {/* Zone 3: Compact Header DEMO / REAL Wallet Selector + Deposit CTA */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <div
+              role="group"
+              aria-label="Wallet selector"
+              className="grid grid-cols-2 p-0.5 bg-[#0A0E17] border border-slate-800 rounded-xl shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setWalletMode('DEMO')}
+                className={`px-1.5 sm:px-2.5 py-0.5 sm:py-1 min-h-[30px] sm:min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
+                  walletMode === 'DEMO'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <div className="text-[8px] sm:text-[8.5px] font-semibold uppercase tracking-wider leading-none opacity-90">
+                  DEMO
+                </div>
+                <div className="text-[10px] sm:text-[11px] font-mono font-bold tabular-nums leading-tight mt-0.5 whitespace-nowrap">
+                  {formatBDT(userSession.demoAccount.balance)}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setWalletMode('REAL')}
+                className={`px-1.5 sm:px-2.5 py-0.5 sm:py-1 min-h-[30px] sm:min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
+                  walletMode === 'REAL'
+                    ? 'bg-slate-800 text-amber-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-0.5 text-[8px] sm:text-[8.5px] font-semibold uppercase tracking-wider leading-none">
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>REAL</span>
+                </div>
+                <div className="text-[10px] sm:text-[11px] font-mono font-bold tabular-nums leading-tight mt-0.5 whitespace-nowrap">
+                  {formatBDT(userSession.realWallet.balance)}
+                </div>
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => navigateTab('DEPOSIT')}
-              className="px-3 py-1.5 sm:px-4 sm:py-2 min-h-[32px] sm:min-h-[36px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-2.5 sm:px-3.5 py-1.5 min-h-[32px] sm:min-h-[36px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-[11px] sm:text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Deposit
             </button>
@@ -461,7 +503,7 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2 sm:px-6 py-2 sm:py-3.5 space-y-2.5 pb-20 sm:pb-24">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2 sm:px-6 py-1.5 sm:py-3 space-y-2 pb-20 sm:pb-24">
         {activeTab === 'HOME' && config && (
           <TradingTerminal
             assets={config.assets}
@@ -469,6 +511,8 @@ export default function App() {
             limits={config.limits}
             compliance={config.compliance}
             userSession={userSession}
+            walletMode={walletMode}
+            onChangeWalletMode={setWalletMode}
             serverTimeOffsetSec={serverTimeOffsetSec}
             onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}

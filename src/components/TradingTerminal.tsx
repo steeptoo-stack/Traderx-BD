@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   ChevronDown,
   Clock,
-  Lock,
   Minus,
   Plus,
   Search,
@@ -36,6 +35,8 @@ interface TradingTerminalProps {
   limits: PlatformLimits;
   compliance: PlatformCompliance;
   userSession: UserSessionData | null;
+  walletMode: 'DEMO' | 'REAL';
+  onChangeWalletMode: (mode: 'DEMO' | 'REAL') => void;
   serverTimeOffsetSec: number;
   onRequireAuth: () => void;
   onRefreshUser: () => void;
@@ -72,6 +73,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
   limits,
   compliance,
   userSession,
+  walletMode,
+  onChangeWalletMode,
   serverTimeOffsetSec,
   onRequireAuth,
   onRefreshUser,
@@ -82,7 +85,6 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
   onSelectTimeframe,
   onNavigateDeposit,
 }) => {
-  const [walletMode, setWalletMode] = useState<'DEMO' | 'REAL'>('DEMO');
   const [amountInput, setAmountInput] = useState<string>(String(Math.max(100, limits.minTrade)));
   const [durationSeconds, setDurationSeconds] = useState<number>(
     TIMEFRAME_SECONDS_MAP[selectedTimeframe] || 60
@@ -271,16 +273,21 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
         walletType: 'DEMO',
         alignToCandle: true,
       });
+      // Immediately render this new entry marker on the chart without waiting for reload
+      setOpenPositions((prev) => [
+        res.trade,
+        ...prev.filter((existing) => existing.id !== res.trade.id),
+      ]);
       setFeedbackMsg(
         `${direction === 'UP' ? 'BUY' : 'SELL'} ${selectedAsset.symbol} @ ${formatPrice(
           res.trade.entry_price
         )} · Closes ${formatClockTime(res.trade.expires_at)}`
       );
-      await loadTrades();
+      setSubmitting(false);
+      void loadTrades();
       onRefreshUser();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to execute order.');
-    } finally {
       setSubmitting(false);
     }
   };
@@ -291,9 +298,9 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
 
   return (
     <div className="space-y-2 sm:space-y-3">
-      {/* Main Responsive Grid: Big Chart on left/top, Compact Controls below chart on mobile / right on desktop */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 sm:gap-3.5 items-stretch">
-        {/* A. Large Centered Candlestick Chart + Compact Indicator/Timeframe Strip */}
+      {/* Main Responsive Grid: Larger Chart on left/top, Compact Controls below chart on mobile / right on desktop */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 sm:gap-3 items-stretch">
+        {/* A. Large Centered Candlestick Chart + Individual Trade Entry Markers */}
         <div className="lg:col-span-8 xl:col-span-9">
           <CandlestickChart
             symbol={selectedAsset?.symbol || 'EUR/USD'}
@@ -306,86 +313,46 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             loading={activeSeries.loading}
             serverTimeOffsetSec={serverTimeOffsetSec}
             openPositions={openPositions}
+            closedPositions={closedPositions}
           />
         </div>
 
-        {/* Compact Mobile-First Trading Control Dock */}
-        <div className="lg:col-span-4 xl:col-span-3 bg-[#111827] border border-slate-800/80 rounded-2xl p-2 sm:p-3 flex flex-col justify-between gap-2">
-          {/* 4. Compact Market Selector + Demo/Real Balance Row */}
-          <div className="flex items-center justify-between gap-1.5">
-            <button
-              type="button"
-              onClick={() => setAssetPickerOpen(true)}
-              className="flex-1 min-w-0 flex items-center justify-between gap-1.5 px-2.5 py-1.5 min-h-[38px] rounded-xl bg-[#0A0E17] border border-slate-700/80 hover:border-blue-500/70 transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="font-display font-bold text-xs sm:text-sm text-slate-100 truncate">
-                  {selectedAsset?.symbol || 'EUR/USD'}
-                </span>
-                <span className="text-[11px] font-mono font-bold text-emerald-400 shrink-0">
-                  +{Math.round(payoutRate * 100)}%
-                </span>
-              </div>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            </button>
-
-            {/* Compact Wallet Switcher */}
-            <div className="grid grid-cols-2 p-0.5 bg-[#0A0E17] border border-slate-800 rounded-xl shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setWalletMode('DEMO');
-                  setErrorMsg(null);
-                }}
-                className={`px-2 py-1 min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
-                  walletMode === 'DEMO'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <div className="text-[8.5px] font-semibold uppercase tracking-wider leading-none opacity-90">
-                  DEMO
-                </div>
-                <div className="text-[10.5px] font-mono font-bold tabular-nums leading-tight mt-0.5">
-                  {userSession ? formatBDT(userSession.demoAccount.balance) : '—'}
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setWalletMode('REAL');
-                  setErrorMsg(null);
-                }}
-                className={`px-2 py-1 min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
-                  walletMode === 'REAL'
-                    ? 'bg-slate-800 text-amber-300'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <div className="flex items-center gap-0.5 text-[8.5px] font-semibold uppercase tracking-wider leading-none">
-                  <Lock className="w-2.5 h-2.5" />
-                  <span>REAL</span>
-                </div>
-                <div className="text-[10.5px] font-mono font-bold tabular-nums leading-tight mt-0.5">
-                  {userSession ? formatBDT(userSession.realWallet.balance) : '—'}
-                </div>
-              </button>
+        {/* Compact Mobile-First Trading Control Dock (Wallet Selector moved to Top Header) */}
+        <div className="lg:col-span-4 xl:col-span-3 bg-[#111827] border border-slate-800/80 rounded-2xl p-2 sm:p-2.5 flex flex-col justify-between gap-1.5 sm:gap-2">
+          {/* Compact Single-Row Market Selector */}
+          <button
+            type="button"
+            onClick={() => setAssetPickerOpen(true)}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 min-h-[34px] rounded-xl bg-[#0A0E17] border border-slate-700/80 hover:border-blue-500/70 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-display font-bold text-xs sm:text-sm text-slate-100 truncate">
+                {selectedAsset?.symbol || 'EUR/USD'}
+              </span>
+              <span className="text-[11px] font-mono font-bold text-emerald-400 shrink-0">
+                +{Math.round(payoutRate * 100)}%
+              </span>
             </div>
-          </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                {formatPrice(currentPrice)}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            </div>
+          </button>
 
-          {/* 5. Compact 2-Column Time/Expiration Dropdown & Investment Controls */}
+          {/* Compact 2-Column Time/Expiration Dropdown & Investment Controls */}
           <div className="grid grid-cols-2 gap-1.5">
             {/* Left: Candle-Synced Expiration Dropdown & Live Countdown */}
-            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 flex flex-col justify-between gap-1.5">
+            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 flex flex-col justify-between gap-1">
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[10.5px] text-slate-400 font-medium inline-flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-blue-400 shrink-0" />
+                <span className="text-[10px] text-slate-400 font-medium inline-flex items-center gap-1">
+                  <Clock className="w-2.5 h-2.5 text-blue-400 shrink-0" />
                   <span>{trackedTrade ? 'Closing' : 'Expiry'}</span>
                 </span>
                 <span
                   aria-label="Trade expiration countdown"
-                  className={`text-xs font-mono font-bold tabular-nums ${
+                  className={`text-[11px] font-mono font-bold tabular-nums ${
                     trackedTrade ? 'text-amber-300' : 'text-blue-400'
                   }`}
                 >
@@ -401,11 +368,11 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   aria-expanded={expiryMenuOpen}
                   aria-label={`Trade expiration ${selectedExpiryOption.fullLabel}`}
                   onClick={() => setExpiryMenuOpen((v) => !v)}
-                  className="w-full min-h-[32px] px-2 py-1 rounded-lg bg-[#111827] border border-slate-700/80 hover:border-blue-500/70 flex items-center justify-between gap-1 text-xs font-mono font-semibold text-slate-100 transition-colors cursor-pointer"
+                  className="w-full min-h-[28px] px-2 py-0.5 rounded-lg bg-[#111827] border border-slate-700/80 hover:border-blue-500/70 flex items-center justify-between gap-1 text-[11px] font-mono font-semibold text-slate-100 transition-colors cursor-pointer"
                 >
                   <span className="truncate">{selectedExpiryOption.fullLabel}</span>
                   <ChevronDown
-                    className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                    className={`w-3 h-3 text-slate-400 shrink-0 transition-transform ${
                       expiryMenuOpen ? 'rotate-180' : ''
                     }`}
                   />
@@ -444,8 +411,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500">
-                <span>{trackedTrade ? 'Trade End' : 'Candle Close'}</span>
+              <div className="flex items-center justify-between text-[9.5px] font-mono tabular-nums text-slate-500 leading-none">
+                <span>{trackedTrade ? 'End' : 'Close'}</span>
                 <span className={trackedTrade ? 'text-amber-300/90' : 'text-slate-400'}>
                   {formatClockTime(displayEndEpoch)}
                 </span>
@@ -453,12 +420,12 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             </div>
 
             {/* Right: Compact Investment Amount Stepper & Quick Chips */}
-            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 flex flex-col justify-between gap-1.5">
+            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 flex flex-col justify-between gap-1">
               <div className="flex items-center justify-between gap-1">
-                <label htmlFor="trade-amount" className="text-[10.5px] text-slate-400 font-medium">
+                <label htmlFor="trade-amount" className="text-[10px] text-slate-400 font-medium">
                   Amount
                 </label>
-                <span className="text-[9.5px] font-mono text-slate-500">
+                <span className="text-[9px] font-mono text-slate-500">
                   {formatBDT(limits.minTrade)}–{formatBDT(limits.maxTrade)}
                 </span>
               </div>
@@ -468,12 +435,12 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   type="button"
                   aria-label="Decrease amount"
                   onClick={() => stepAmount(-50)}
-                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
+                  className="w-7 h-7 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
                 >
-                  <Minus className="w-3.5 h-3.5" />
+                  <Minus className="w-3 h-3" />
                 </button>
                 <div className="relative flex-1 min-w-0">
-                  <span className="absolute left-1.5 top-1/2 -translate-y-1/2 font-mono text-[11px] text-slate-400 pointer-events-none">
+                  <span className="absolute left-1.5 top-1/2 -translate-y-1/2 font-mono text-[10.5px] text-slate-400 pointer-events-none">
                     ৳
                   </span>
                   <input
@@ -487,16 +454,16 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                       setAmountInput(e.target.value);
                       setErrorMsg(null);
                     }}
-                    className="w-full h-8 bg-[#111827] border border-slate-700/80 focus:border-blue-500 rounded-lg pl-4 pr-1 text-center text-xs font-mono font-bold tabular-nums text-slate-100 outline-none"
+                    className="w-full h-7 bg-[#111827] border border-slate-700/80 focus:border-blue-500 rounded-lg pl-4 pr-1 text-center text-[11.5px] font-mono font-bold tabular-nums text-slate-100 outline-none"
                   />
                 </div>
                 <button
                   type="button"
                   aria-label="Increase amount"
                   onClick={() => stepAmount(50)}
-                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
+                  className="w-7 h-7 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5" />
+                  <Plus className="w-3 h-3" />
                 </button>
               </div>
 
@@ -509,7 +476,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                       setAmountInput(String(q));
                       setErrorMsg(null);
                     }}
-                    className={`min-h-[26px] px-0.5 text-[10px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`h-6 px-0.5 text-[9.5px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap cursor-pointer ${
                       Number(amountInput) === q
                         ? 'bg-slate-800 border-slate-600 text-slate-100'
                         : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-200'
@@ -523,13 +490,13 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           </div>
 
           {!amountValid && amountInput !== '' && (
-            <p className="text-[11px] text-rose-400 px-1">
+            <p className="text-[10.5px] text-rose-400 px-1 leading-tight">
               Amount must be {formatBDT(limits.minTrade)} – {formatBDT(limits.maxTrade)}.
             </p>
           )}
 
-          {/* 6. Payout & Total Return Readout */}
-          <div className="flex items-center justify-between gap-2 px-1 text-[11.5px] sm:text-xs">
+          {/* Compact Payout & Total Return Readout */}
+          <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
             <div className="text-slate-400">
               Payout{' '}
               <span className="font-mono font-semibold text-emerald-400">
@@ -546,20 +513,20 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
 
           {/* Alerts */}
           {walletMode === 'REAL' && !compliance.realTradingEnabled && (
-            <div className="p-1.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+            <div className="p-1.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[10.5px] text-amber-200 flex items-center justify-between gap-2">
               <span className="truncate">Real Wallet locked pending KYC/regulatory setup.</span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setWalletMode('DEMO')}
-                  className="text-blue-300 font-semibold hover:underline"
+                  onClick={() => onChangeWalletMode('DEMO')}
+                  className="text-blue-300 font-semibold hover:underline cursor-pointer"
                 >
                   DEMO
                 </button>
                 <button
                   type="button"
                   onClick={onNavigateDeposit}
-                  className="text-emerald-300 font-semibold hover:underline"
+                  className="text-emerald-300 font-semibold hover:underline cursor-pointer"
                 >
                   Deposit
                 </button>
@@ -568,34 +535,34 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           )}
 
           {errorMsg && (
-            <div className="p-2 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-200">
+            <div className="p-1.5 rounded-xl bg-rose-950/50 border border-rose-800/60 text-[11px] text-rose-200">
               {errorMsg}
             </div>
           )}
           {feedbackMsg && (
-            <div className="p-1.5 rounded-xl bg-emerald-950/40 border border-emerald-800/60 text-[11px] text-emerald-200 font-mono">
+            <div className="p-1.5 rounded-xl bg-emerald-950/40 border border-emerald-800/60 text-[10.5px] text-emerald-200 font-mono">
               {feedbackMsg}
             </div>
           )}
 
-          {/* 7. Large Green BUY & Red SELL Buttons */}
+          {/* Compact Green BUY & Red SELL Buttons */}
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               disabled={submitting || walletMode === 'REAL'}
               onClick={() => handleOpenTrade('UP')}
-              className="flex items-center justify-center gap-1.5 py-2.5 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center justify-center gap-1.5 py-2 min-h-[42px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm transition-all whitespace-nowrap cursor-pointer"
             >
-              <ArrowUpRight className="w-5 h-5" />
+              <ArrowUpRight className="w-4 h-4" />
               <span>BUY</span>
             </button>
             <button
               type="button"
               disabled={submitting || walletMode === 'REAL'}
               onClick={() => handleOpenTrade('DOWN')}
-              className="flex items-center justify-center gap-1.5 py-2.5 min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center justify-center gap-1.5 py-2 min-h-[42px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm transition-all whitespace-nowrap cursor-pointer"
             >
-              <ArrowDownRight className="w-5 h-5" />
+              <ArrowDownRight className="w-4 h-4" />
               <span>SELL</span>
             </button>
           </div>
