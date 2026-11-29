@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api, formatBDT, setAdminToken } from '../api';
 import type {
+  AccountStatusAuditLog,
   AdminDashboardStats,
   AdminUserRecord,
   AppNotification,
@@ -28,6 +29,7 @@ import type {
   PaymentMethod,
   SupportTicket,
   TradePosition,
+  UserSummaryMetrics,
   WithdrawalRequest,
 } from '../types';
 import { AdminAuthGate } from './AdminAuthGate';
@@ -92,6 +94,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
   const [recentDeposits, setRecentDeposits] = useState<DepositRequest[]>([]);
   const [recentAudits, setRecentAudits] = useState<Array<Record<string, unknown>>>([]);
   const [users, setUsers] = useState<Array<Record<string, unknown>>>([]);
+  const [userSummary, setUserSummary] = useState<UserSummaryMetrics | null>(null);
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [depositStatusFilter, setDepositStatusFilter] = useState('ALL');
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
@@ -115,6 +118,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [roles, setRoles] = useState<Array<{ id: number; name: string; description: string }>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
+  const [accountStatusLogs, setAccountStatusLogs] = useState<AccountStatusAuditLog[]>([]);
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sectionError, setSectionError] = useState<string | null>(null);
@@ -133,6 +137,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
       } else if (sec === 'USERS' || sec === 'KYC') {
         const res = await api.admin.getUsers();
         setUsers(res.users);
+        setUserSummary(res.summary ?? null);
       } else if (sec === 'DEPOSITS') {
         const res = await api.admin.getDeposits(depositStatusFilter);
         setDeposits(res.deposits);
@@ -146,6 +151,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
           api.admin.getBalanceHistory(),
         ]);
         setUsers(uRes.users);
+        setUserSummary(uRes.summary ?? null);
         setAdjustments(bRes.adjustments);
       } else if (sec === 'WITHDRAWALS') {
         const res = await api.admin.getWithdrawals();
@@ -165,8 +171,12 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         setAdmins(res.admins);
         setRoles(res.roles);
       } else if (sec === 'AUDIT_LOGS') {
-        const res = await api.admin.getAuditLogs();
-        setAuditLogs(res.logs);
+        const [auditRes, statusAuditRes] = await Promise.all([
+          api.admin.getAuditLogs(),
+          api.admin.getAccountStatusLogs().catch(() => ({ logs: [] as AccountStatusAuditLog[] })),
+        ]);
+        setAuditLogs(auditRes.logs);
+        setAccountStatusLogs(statusAuditRes.logs);
       } else if (
         sec === 'PLATFORM_SETTINGS' ||
         sec === 'DEPOSIT_LIMITS' ||
@@ -413,8 +423,14 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         {section === 'USERS' && (
           <AdminUsersView
             users={users}
+            summary={userSummary}
+            isSuperAdmin={adminUser.roleName === 'SUPER_ADMIN'}
             mode="USERS"
-            onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
+            onSearch={async (q, st) => {
+              const res = await api.admin.getUsers(q, st || 'ALL');
+              setUsers(res.users);
+              if (res.summary) setUserSummary(res.summary);
+            }}
             onRefresh={() => loadSectionData('USERS')}
           />
         )}
@@ -422,8 +438,14 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
         {section === 'KYC' && (
           <AdminUsersView
             users={users}
+            summary={userSummary}
+            isSuperAdmin={adminUser.roleName === 'SUPER_ADMIN'}
             mode="KYC"
-            onSearch={async (q) => setUsers((await api.admin.getUsers(q)).users)}
+            onSearch={async (q, st) => {
+              const res = await api.admin.getUsers(q, st || 'ALL');
+              setUsers(res.users);
+              if (res.summary) setUserSummary(res.summary);
+            }}
             onRefresh={() => loadSectionData('KYC')}
           />
         )}
@@ -483,7 +505,9 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
           />
         )}
 
-        {section === 'AUDIT_LOGS' && <AdminAuditLogsView logs={auditLogs} />}
+        {section === 'AUDIT_LOGS' && (
+          <AdminAuditLogsView logs={auditLogs} accountStatusLogs={accountStatusLogs} />
+        )}
 
         {section === 'PLATFORM_SETTINGS' && (
           <AdminSettingsView

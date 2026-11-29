@@ -349,6 +349,30 @@ export function initDatabase() {
       count INTEGER NOT NULL,
       window_start INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS account_status_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      target_username TEXT NOT NULL,
+      target_account_uid TEXT NOT NULL DEFAULT '',
+      previous_status TEXT NOT NULL,
+      new_status TEXT NOT NULL,
+      action_type TEXT NOT NULL,
+      admin_id INTEGER NOT NULL REFERENCES admin_users(id),
+      admin_username TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      ip_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_acct_status_audit_user ON account_status_audit_logs(target_user_id, id DESC);
+
+    CREATE TABLE IF NOT EXISTS super_admin_status_gates (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      admin_id INTEGER NOT NULL REFERENCES admin_users(id),
+      expected_status TEXT NOT NULL CHECK (expected_status IN ('ACTIVE', 'SUSPENDED', 'DISABLED')),
+      expires_at INTEGER NOT NULL
+    );
   `);
 
   runSchemaMigrations();
@@ -367,9 +391,47 @@ function runSchemaMigrations() {
   if (!hasColumn('users', 'token_version')) {
     db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
   }
+  if (!hasColumn('users', 'status_reason')) {
+    db.exec("ALTER TABLE users ADD COLUMN status_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!hasColumn('users', 'status_updated_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN status_updated_at TEXT');
+  }
+  if (!hasColumn('users', 'status_updated_by_admin_id')) {
+    db.exec('ALTER TABLE users ADD COLUMN status_updated_by_admin_id INTEGER REFERENCES admin_users(id)');
+  }
+  if (!hasColumn('users', 'is_permanently_restricted')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_permanently_restricted INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!hasColumn('users', 'account_permissions_json')) {
+    db.exec(
+      'ALTER TABLE users ADD COLUMN account_permissions_json TEXT NOT NULL DEFAULT \'{"canTrade":true,"canDeposit":true,"canWithdraw":true}\''
+    );
+  }
+
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account_uid ON users(account_uid)');
   db.prepare(
     "UPDATE users SET account_uid = 'TXBD-' || (100000 + id) WHERE account_uid IS NULL OR account_uid = ''"
+  ).run();
+
+  // Safely repair/normalize broken statuses without altering legitimately suspended/disabled accounts
+  db.exec('DROP TRIGGER IF EXISTS trg_users_status_superadmin_only');
+  db.exec('DROP TRIGGER IF EXISTS trg_users_permissions_superadmin_only');
+  db.prepare(
+    "UPDATE users SET status = 'ACTIVE' WHERE LOWER(TRIM(COALESCE(status, ''))) IN ('', 'active') AND status != 'ACTIVE'"
+  ).run();
+  db.prepare('UPDATE users SET token_version = 1 WHERE token_version IS NULL OR token_version < 1').run();
+  db.prepare(
+    'UPDATE users SET account_permissions_json = \'{"canTrade":true,"canDeposit":true,"canWithdraw":true}\' WHERE account_permissions_json IS NULL OR TRIM(account_permissions_json) = \'\''
+  ).run();
+
+  // Ensure every existing user account has its required profile, demo wallet, and real wallet records
+  db.prepare("INSERT OR IGNORE INTO user_profiles (user_id, country) SELECT id, 'Bangladesh' FROM users").run();
+  db.prepare(
+    "INSERT OR IGNORE INTO demo_accounts (user_id, currency, balance, total_deposited, total_pnl) SELECT id, 'BDT', 10000, 10000, 0 FROM users"
+  ).run();
+  db.prepare(
+    "INSERT OR IGNORE INTO wallets (user_id, currency, balance, locked_balance, is_unlocked, compliance_approved) SELECT id, 'BDT', 0, 0, 0, 0 FROM users"
   ).run();
 
   if (!hasColumn('user_profiles', 'avatar_data_url')) {
@@ -381,6 +443,69 @@ function runSchemaMigrations() {
   if (!hasColumn('withdrawal_requests', 'is_reserved')) {
     db.exec('ALTER TABLE withdrawal_requests ADD COLUMN is_reserved INTEGER NOT NULL DEFAULT 0');
   }
+
+  // Immutable Audit Triggers: Account status audit logs cannot be modified or deleted via app or SQL
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_account_status_audit_no_update
+    BEFORE UPDATE ON account_status_audit_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'Account status audit logs are immutable and cannot be modified.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_account_status_audit_no_delete
+    BEFORE DELETE ON account_status_audit_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'Account status audit logs are permanent and cannot be deleted.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_status_insert_valid
+    BEFORE INSERT ON users
+    WHEN NEW.status NOT IN ('ACTIVE', 'SUSPENDED', 'DISABLED')
+    BEGIN
+      SELECT RAISE(ABORT, 'Invalid user account status.');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_status_superadmin_only
+    BEFORE UPDATE OF status, is_permanently_restricted ON users
+    WHEN (NEW.status != OLD.status OR NEW.is_permanently_restricted != OLD.is_permanently_restricted)
+    BEGIN
+      SELECT CASE
+        WHEN NEW.status NOT IN ('ACTIVE', 'SUSPENDED', 'DISABLED') THEN
+          RAISE(ABORT, 'Invalid user account status value.')
+        WHEN NOT EXISTS (
+          SELECT 1
+          FROM super_admin_status_gates g
+          JOIN admin_users a ON g.admin_id = a.id
+          JOIN admin_roles r ON a.role_id = r.id
+          WHERE g.user_id = NEW.id
+            AND g.expected_status = NEW.status
+            AND a.is_active = 1
+            AND r.name = 'SUPER_ADMIN'
+            AND g.expires_at >= unixepoch()
+        ) THEN
+          RAISE(ABORT, 'Account status and restriction changes require verified Super Admin authorization.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_users_permissions_superadmin_only
+    BEFORE UPDATE OF account_permissions_json ON users
+    WHEN NEW.account_permissions_json != OLD.account_permissions_json
+    BEGIN
+      SELECT CASE
+        WHEN NOT EXISTS (
+          SELECT 1
+          FROM super_admin_status_gates g
+          JOIN admin_users a ON g.admin_id = a.id
+          JOIN admin_roles r ON a.role_id = r.id
+          WHERE g.user_id = NEW.id
+            AND a.is_active = 1
+            AND r.name = 'SUPER_ADMIN'
+            AND g.expires_at >= unixepoch()
+        ) THEN
+          RAISE(ABORT, 'Account permission changes require verified Super Admin authorization.')
+      END;
+    END;
+  `);
 }
 
 function seedInitialData() {
@@ -394,7 +519,7 @@ function seedInitialData() {
   `);
   upsertRole.run(
     'SUPER_ADMIN',
-    'Full platform, financial, security, and compliance authority',
+    'Full platform, account security, financial, and compliance authority',
     JSON.stringify(['*'])
   );
   upsertRole.run(
@@ -404,8 +529,8 @@ function seedInitialData() {
   );
   upsertRole.run(
     'COMPLIANCE_ADMIN',
-    'KYC verification, audit logs, user status, and real-money compliance checks',
-    JSON.stringify(['kyc', 'audit', 'users', 'users:read', 'dashboard'])
+    'KYC verification, audit logs, and real-money compliance checks (read-only user status)',
+    JSON.stringify(['kyc', 'audit', 'users:read', 'dashboard'])
   );
   upsertRole.run(
     'SUPPORT_ADMIN',

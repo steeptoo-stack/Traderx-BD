@@ -286,16 +286,56 @@ export const api = {
         recentDeposits: import('./types').DepositRequest[];
         recentAudits: Array<Record<string, unknown>>;
       }>('/api/admin/dashboard', {}, 'admin'),
-    getUsers: (q = '') =>
-      request<{ users: Array<Record<string, unknown>> }>(
-        `/api/admin/users?q=${encodeURIComponent(q)}`,
+    getUsers: (q = '', status = 'ALL') =>
+      request<{
+        users: Array<Record<string, unknown>>;
+        summary?: import('./types').UserSummaryMetrics;
+      }>(
+        `/api/admin/users?q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`,
         {},
         'admin'
       ),
-    updateUserStatus: (id: number, status: 'ACTIVE' | 'SUSPENDED') =>
-      request<{ ok: boolean }>(
+    updateUserStatus: (
+      id: number,
+      body: {
+        action: import('./types').AccountStatusAction;
+        reason: string;
+        adminPassword: string;
+      }
+    ) =>
+      request<{ ok: boolean; result: Record<string, unknown> }>(
         `/api/admin/users/${id}/status`,
-        { method: 'PATCH', body: JSON.stringify({ status }) },
+        { method: 'PATCH', body: JSON.stringify(body) },
+        'admin'
+      ),
+    updateUserPermissions: (
+      id: number,
+      body: {
+        canTrade: boolean;
+        canDeposit: boolean;
+        canWithdraw: boolean;
+        reason: string;
+        adminPassword: string;
+      }
+    ) =>
+      request<{ ok: boolean; permissions: import('./types').AccountPermissions }>(
+        `/api/admin/users/${id}/permissions`,
+        { method: 'PATCH', body: JSON.stringify(body) },
+        'admin'
+      ),
+    getUserHistory: (id: number) =>
+      request<{
+        user: Record<string, unknown>;
+        statusHistory: import('./types').AccountStatusAuditLog[];
+        balanceAdjustments: Array<Record<string, unknown>>;
+        recentTrades: import('./types').TradePosition[];
+        recentDeposits: import('./types').DepositRequest[];
+        recentWithdrawals: import('./types').WithdrawalRequest[];
+      }>(`/api/admin/users/${id}/history`, {}, 'admin'),
+    getAccountStatusLogs: () =>
+      request<{ logs: import('./types').AccountStatusAuditLog[] }>(
+        '/api/admin/account-status-logs',
+        {},
         'admin'
       ),
     updateUserKyc: (id: number, kycStatus: string, unlockRealWallet: boolean) =>

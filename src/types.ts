@@ -118,6 +118,43 @@ export interface BalanceAdjustment {
   created_at: string;
 }
 
+export interface AccountPermissions {
+  canTrade: boolean;
+  canDeposit: boolean;
+  canWithdraw: boolean;
+}
+
+export type AccountStatusAction =
+  | 'SUSPEND'
+  | 'DISABLE'
+  | 'ACTIVATE'
+  | 'REACTIVATE'
+  | 'RESTRICT';
+
+export interface UserSummaryMetrics {
+  totalUsers: number;
+  activeUsers: number;
+  suspendedUsers: number;
+  disabledUsers: number;
+  restrictedUsers: number;
+  recentlyRegisteredUsers: number;
+}
+
+export interface AccountStatusAuditLog {
+  id: number;
+  target_user_id: number;
+  target_username: string;
+  target_account_uid: string;
+  previous_status: string;
+  new_status: string;
+  action_type: string;
+  admin_id: number;
+  admin_username: string;
+  reason: string;
+  ip_address: string;
+  created_at: string;
+}
+
 export interface UserSessionData {
   user: {
     id: number;
@@ -125,6 +162,9 @@ export interface UserSessionData {
     username: string;
     email: string;
     status: string;
+    status_reason?: string;
+    is_permanently_restricted?: number;
+    permissions?: AccountPermissions;
     kyc_status: string;
     is_demo_sandbox?: number;
     created_at?: string;
@@ -265,6 +305,8 @@ export interface AdminUserRecord {
 export interface AdminDashboardStats {
   totalUsers: number;
   activeUsers: number;
+  suspendedUsers?: number;
+  disabledUsers?: number;
   pendingDeposits: number;
   approvedDeposits: number;
   rejectedDeposits: number;

@@ -10,9 +10,12 @@ import {
   generateTotpQrDataUrl,
   generateTotpSecret,
   logAdminAudit,
+  parseAccountPermissions,
   requireAdmin,
+  requireSuperAdmin,
   signToken,
   timingSafeEqualStrings,
+  verifySuperAdminPassword,
   verifyTotpCode,
 } from '../auth.ts';
 
@@ -380,7 +383,7 @@ adminRouter.post('/security/password', requireAdmin(), (req: AuthedRequest, res)
   res.json({ ok: true });
 });
 
-adminRouter.get('/security/admins', requireAdmin('*'), (_req, res) => {
+adminRouter.get('/security/admins', requireSuperAdmin(), (_req, res) => {
   const admins = db
     .prepare(`
       SELECT a.id, a.username, a.email, a.totp_enabled, a.is_active, a.failed_attempts, a.last_login_at, a.created_at,
@@ -394,7 +397,7 @@ adminRouter.get('/security/admins', requireAdmin('*'), (_req, res) => {
   res.json({ admins, roles });
 });
 
-adminRouter.post('/security/admins', requireAdmin('*'), (req: AuthedRequest, res) => {
+adminRouter.post('/security/admins', requireSuperAdmin(), (req: AuthedRequest, res) => {
   const { username, email, password, roleId } = req.body ?? {};
   if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username.trim())) {
     res.status(400).json({ error: 'Invalid admin username.' });
@@ -436,7 +439,7 @@ adminRouter.post('/security/admins', requireAdmin('*'), (req: AuthedRequest, res
   }
 });
 
-adminRouter.patch('/security/admins/:id/toggle', requireAdmin('*'), (req: AuthedRequest, res) => {
+adminRouter.patch('/security/admins/:id/toggle', requireSuperAdmin(), (req: AuthedRequest, res) => {
   const targetId = Number(req.params.id);
   if (targetId === req.admin!.id) {
     res.status(400).json({ error: 'You cannot disable your own active session account.' });
@@ -469,7 +472,9 @@ adminRouter.patch('/security/admins/:id/toggle', requireAdmin('*'), (req: Authed
 
 adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
   const totalUsers = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
-  const activeUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'ACTIVE'").get() as { c: number }).c;
+  const activeUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'ACTIVE' AND is_permanently_restricted = 0").get() as { c: number }).c;
+  const suspendedUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'SUSPENDED'").get() as { c: number }).c;
+  const disabledUsers = (db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'DISABLED' OR is_permanently_restricted = 1").get() as { c: number }).c;
   const pendingDeposits = (
     db.prepare("SELECT COUNT(*) as c FROM deposit_requests WHERE status IN ('PENDING', 'INFO_REQUESTED')").get() as {
       c: number;
@@ -515,6 +520,8 @@ adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
     stats: {
       totalUsers,
       activeUsers,
+      suspendedUsers,
+      disabledUsers,
       pendingDeposits,
       approvedDeposits,
       rejectedDeposits,
@@ -529,39 +536,401 @@ adminRouter.get('/dashboard', requireAdmin('dashboard'), (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. USERS & ACCOUNT VERIFICATION (KYC)
+// 2. USERS, SUPER ADMIN ACCOUNT SECURITY & KYC
 // ---------------------------------------------------------------------------
 
 adminRouter.get('/users', requireAdmin('users:read'), (req, res) => {
-  const search = typeof req.query.q === 'string' ? `%${req.query.q.trim()}%` : '%';
+  const search = typeof req.query.q === 'string' && req.query.q.trim() ? `%${req.query.q.trim()}%` : '%';
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : 'ALL';
+
+  let statusClause = '';
+  if (statusFilter === 'ACTIVE') {
+    statusClause = "AND u.status = 'ACTIVE' AND u.is_permanently_restricted = 0";
+  } else if (statusFilter === 'SUSPENDED') {
+    statusClause = "AND u.status = 'SUSPENDED'";
+  } else if (statusFilter === 'DISABLED') {
+    statusClause = "AND u.status = 'DISABLED'";
+  } else if (statusFilter === 'RESTRICTED') {
+    statusClause = 'AND u.is_permanently_restricted = 1';
+  }
+
   const users = db
     .prepare(`
-      SELECT u.id, u.account_uid, u.username, u.email, u.status, u.kyc_status, u.is_demo_sandbox, u.created_at, u.last_login_at,
+      SELECT u.id, u.account_uid, u.username, u.email, u.status, u.status_reason, u.status_updated_at,
+             u.is_permanently_restricted, u.account_permissions_json, u.kyc_status, u.is_demo_sandbox,
+             u.created_at, u.last_login_at, sau.username as status_updated_by_username,
              p.full_name, p.phone, p.country, p.nid_number, p.address, p.avatar_data_url,
              da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
              w.balance as real_balance, w.locked_balance as real_locked_balance, w.is_unlocked as real_unlocked, w.compliance_approved as real_compliance_approved
       FROM users u
+      LEFT JOIN admin_users sau ON u.status_updated_by_admin_id = sau.id
       LEFT JOIN user_profiles p ON u.id = p.user_id
       LEFT JOIN demo_accounts da ON u.id = da.user_id
       LEFT JOIN wallets w ON u.id = w.user_id
-      WHERE u.username LIKE ? OR u.email LIKE ? OR COALESCE(u.account_uid, '') LIKE ? OR CAST(u.id AS TEXT) LIKE ?
+      WHERE (u.username LIKE ? OR u.email LIKE ? OR COALESCE(u.account_uid, '') LIKE ? OR CAST(u.id AS TEXT) LIKE ?)
+      ${statusClause}
       ORDER BY u.id DESC
     `)
-    .all(search, search, search, search);
+    .all(search, search, search, search) as Array<Record<string, unknown>>;
 
-  res.json({ users });
+  const enrichedUsers = users.map((u) => ({
+    ...u,
+    permissions: parseAccountPermissions(u.account_permissions_json),
+  }));
+
+  const summary = db
+    .prepare(`
+      SELECT
+        COUNT(*) as totalUsers,
+        SUM(CASE WHEN status = 'ACTIVE' AND is_permanently_restricted = 0 THEN 1 ELSE 0 END) as activeUsers,
+        SUM(CASE WHEN status = 'SUSPENDED' THEN 1 ELSE 0 END) as suspendedUsers,
+        SUM(CASE WHEN status = 'DISABLED' THEN 1 ELSE 0 END) as disabledUsers,
+        SUM(CASE WHEN is_permanently_restricted = 1 THEN 1 ELSE 0 END) as restrictedUsers,
+        SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) as recentlyRegisteredUsers
+      FROM users
+    `)
+    .get() as Record<string, number | null>;
+
+  res.json({
+    users: enrichedUsers,
+    summary: {
+      totalUsers: Number(summary.totalUsers || 0),
+      activeUsers: Number(summary.activeUsers || 0),
+      suspendedUsers: Number(summary.suspendedUsers || 0),
+      disabledUsers: Number(summary.disabledUsers || 0),
+      restrictedUsers: Number(summary.restrictedUsers || 0),
+      recentlyRegisteredUsers: Number(summary.recentlyRegisteredUsers || 0),
+    },
+  });
 });
 
-adminRouter.patch('/users/:id/status', requireAdmin('users'), (req: AuthedRequest, res) => {
+adminRouter.patch('/users/:id/status', requireSuperAdmin(), (req: AuthedRequest, res) => {
   const userId = Number(req.params.id);
-  const { status } = req.body ?? {};
-  if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
-    res.status(400).json({ error: 'Status must be ACTIVE or SUSPENDED.' });
+  const { action, status, reason, adminPassword } = req.body ?? {};
+
+  if (!Number.isInteger(userId) || userId <= 0) {
+    res.status(400).json({ error: 'Valid target user ID is required.' });
     return;
   }
-  db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
-  logAdminAudit(req.admin!.id, req.admin!.username, 'UPDATE_USER_STATUS', 'users', userId, { status }, req.ip);
-  res.json({ ok: true });
+
+  let resolvedAction = typeof action === 'string' ? action.trim().toUpperCase() : '';
+  if (!resolvedAction && typeof status === 'string') {
+    const upperStatus = status.trim().toUpperCase();
+    if (upperStatus === 'SUSPENDED') resolvedAction = 'SUSPEND';
+    else if (upperStatus === 'DISABLED') resolvedAction = 'DISABLE';
+    else if (upperStatus === 'ACTIVE') resolvedAction = 'REACTIVATE';
+  }
+
+  const validActions = new Set(['SUSPEND', 'DISABLE', 'ACTIVATE', 'REACTIVATE', 'RESTRICT']);
+  if (!validActions.has(resolvedAction)) {
+    res.status(400).json({
+      error: 'Action must be SUSPEND, DISABLE, ACTIVATE, REACTIVATE, or RESTRICT.',
+    });
+    return;
+  }
+
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+  if (cleanReason.length < 5 || cleanReason.length > 500) {
+    res.status(400).json({
+      error: 'A clear administrative reason (5–500 characters) is mandatory for every account status change.',
+    });
+    return;
+  }
+
+  if (typeof adminPassword !== 'string' || !verifySuperAdminPassword(req.admin!.id, adminPassword)) {
+    logAdminAudit(
+      req.admin!.id,
+      req.admin!.username,
+      'SUPER_ADMIN_REAUTH_FAILED',
+      'users',
+      userId,
+      { attemptedAction: resolvedAction },
+      req.ip
+    );
+    res.status(401).json({
+      error: 'Super Admin password verification failed. Account status was not changed.',
+    });
+    return;
+  }
+
+  const nextStatus =
+    resolvedAction === 'SUSPEND'
+      ? 'SUSPENDED'
+      : resolvedAction === 'DISABLE' || resolvedAction === 'RESTRICT'
+      ? 'DISABLED'
+      : 'ACTIVE';
+  const nextRestricted = resolvedAction === 'RESTRICT' ? 1 : 0;
+
+  try {
+    let resultPayload: Record<string, unknown> = {};
+    const tx = db.transaction(() => {
+      const target = db
+        .prepare('SELECT id, username, account_uid, status, is_permanently_restricted FROM users WHERE id = ?')
+        .get(userId) as
+        | {
+            id: number;
+            username: string;
+            account_uid: string;
+            status: string;
+            is_permanently_restricted: number;
+          }
+        | undefined;
+      if (!target) {
+        throw new Error('USER_NOT_FOUND');
+      }
+
+      const previousStatusLabel =
+        target.is_permanently_restricted === 1 ? 'RESTRICTED' : target.status;
+      const newStatusLabel = nextRestricted === 1 ? 'RESTRICTED' : nextStatus;
+
+      const expiresAt = Math.floor(Date.now() / 1000) + 30;
+      db.prepare(
+        `INSERT INTO super_admin_status_gates (user_id, admin_id, expected_status, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           admin_id = excluded.admin_id,
+           expected_status = excluded.expected_status,
+           expires_at = excluded.expires_at`
+      ).run(userId, req.admin!.id, nextStatus, expiresAt);
+
+      db.prepare(`
+        UPDATE users
+        SET status = ?,
+            status_reason = ?,
+            status_updated_at = datetime('now'),
+            status_updated_by_admin_id = ?,
+            is_permanently_restricted = ?,
+            token_version = token_version + 1
+        WHERE id = ?
+      `).run(nextStatus, cleanReason, req.admin!.id, nextRestricted, userId);
+
+      db.prepare('DELETE FROM super_admin_status_gates WHERE user_id = ?').run(userId);
+
+      db.prepare(`
+        INSERT INTO account_status_audit_logs (
+          target_user_id, target_username, target_account_uid,
+          previous_status, new_status, action_type,
+          admin_id, admin_username, reason, ip_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        userId,
+        target.username,
+        target.account_uid || `TXBD-${100000 + userId}`,
+        previousStatusLabel,
+        newStatusLabel,
+        resolvedAction,
+        req.admin!.id,
+        req.admin!.username,
+        cleanReason,
+        req.ip || ''
+      );
+
+      db.prepare(`
+        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+        VALUES ('USER', ?, 'SECURITY_ALERT', 'Account Status Updated by Super Admin', ?)
+      `).run(
+        userId,
+        `Your account status was updated to ${newStatusLabel} by Super Admin (${req.admin!.username}). Reason: ${cleanReason}`
+      );
+
+      logAdminAudit(
+        req.admin!.id,
+        req.admin!.username,
+        `USER_ACCOUNT_${resolvedAction}`,
+        'users',
+        userId,
+        {
+          targetUsername: target.username,
+          targetUid: target.account_uid,
+          previousStatus: previousStatusLabel,
+          newStatus: newStatusLabel,
+          reason: cleanReason,
+        },
+        req.ip
+      );
+
+      resultPayload = {
+        userId,
+        username: target.username,
+        previousStatus: previousStatusLabel,
+        newStatus: newStatusLabel,
+        status: nextStatus,
+        isPermanentlyRestricted: nextRestricted === 1,
+      };
+    });
+
+    tx();
+    res.json({ ok: true, result: resultPayload });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'USER_NOT_FOUND') {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to update user account status.' });
+  }
+});
+
+adminRouter.patch('/users/:id/permissions', requireSuperAdmin(), (req: AuthedRequest, res) => {
+  const userId = Number(req.params.id);
+  const { canTrade, canDeposit, canWithdraw, reason, adminPassword } = req.body ?? {};
+
+  if (!Number.isInteger(userId) || userId <= 0) {
+    res.status(400).json({ error: 'Valid target user ID is required.' });
+    return;
+  }
+
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+  if (cleanReason.length < 5 || cleanReason.length > 500) {
+    res.status(400).json({ error: 'Reason (5–500 characters) is required to update account permissions.' });
+    return;
+  }
+
+  if (typeof adminPassword !== 'string' || !verifySuperAdminPassword(req.admin!.id, adminPassword)) {
+    res.status(401).json({ error: 'Super Admin password verification failed.' });
+    return;
+  }
+
+  const nextPerms = {
+    canTrade: Boolean(canTrade),
+    canDeposit: Boolean(canDeposit),
+    canWithdraw: Boolean(canWithdraw),
+  };
+
+  try {
+    const tx = db.transaction(() => {
+      const target = db
+        .prepare('SELECT id, username, account_uid, status, account_permissions_json FROM users WHERE id = ?')
+        .get(userId) as
+        | {
+            id: number;
+            username: string;
+            account_uid: string;
+            status: string;
+            account_permissions_json: string;
+          }
+        | undefined;
+      if (!target) throw new Error('USER_NOT_FOUND');
+
+      const expiresAt = Math.floor(Date.now() / 1000) + 30;
+      db.prepare(
+        `INSERT INTO super_admin_status_gates (user_id, admin_id, expected_status, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           admin_id = excluded.admin_id,
+           expected_status = excluded.expected_status,
+           expires_at = excluded.expires_at`
+      ).run(userId, req.admin!.id, target.status, expiresAt);
+
+      db.prepare('UPDATE users SET account_permissions_json = ? WHERE id = ?').run(
+        JSON.stringify(nextPerms),
+        userId
+      );
+
+      db.prepare('DELETE FROM super_admin_status_gates WHERE user_id = ?').run(userId);
+
+      db.prepare(`
+        INSERT INTO account_status_audit_logs (
+          target_user_id, target_username, target_account_uid,
+          previous_status, new_status, action_type,
+          admin_id, admin_username, reason, ip_address
+        ) VALUES (?, ?, ?, ?, ?, 'UPDATE_PERMISSIONS', ?, ?, ?, ?)
+      `).run(
+        userId,
+        target.username,
+        target.account_uid || `TXBD-${100000 + userId}`,
+        target.status,
+        target.status,
+        req.admin!.id,
+        req.admin!.username,
+        `${cleanReason} [Permissions: Trade=${nextPerms.canTrade}, Deposit=${nextPerms.canDeposit}, Withdraw=${nextPerms.canWithdraw}]`,
+        req.ip || ''
+      );
+
+      logAdminAudit(
+        req.admin!.id,
+        req.admin!.username,
+        'USER_PERMISSIONS_UPDATED',
+        'users',
+        userId,
+        { permissions: nextPerms, reason: cleanReason },
+        req.ip
+      );
+    });
+    tx();
+    res.json({ ok: true, permissions: nextPerms });
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'USER_NOT_FOUND') {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to update account permissions.' });
+  }
+});
+
+adminRouter.get('/users/:id/history', requireAdmin('users:read'), (req, res) => {
+  const userId = Number(req.params.id);
+  const user = db
+    .prepare(`
+      SELECT u.id, u.account_uid, u.username, u.email, u.status, u.status_reason, u.status_updated_at,
+             u.is_permanently_restricted, u.account_permissions_json, u.kyc_status, u.is_demo_sandbox,
+             u.created_at, u.last_login_at, sau.username as status_updated_by_username,
+             p.full_name, p.phone, p.country, p.nid_number, p.address,
+             da.balance as demo_balance, da.total_deposited as demo_total_deposited, da.total_pnl as demo_total_pnl,
+             w.balance as real_balance, w.locked_balance as real_locked_balance, w.is_unlocked as real_unlocked, w.compliance_approved as real_compliance_approved
+      FROM users u
+      LEFT JOIN admin_users sau ON u.status_updated_by_admin_id = sau.id
+      LEFT JOIN user_profiles p ON u.id = p.user_id
+      LEFT JOIN demo_accounts da ON u.id = da.user_id
+      LEFT JOIN wallets w ON u.id = w.user_id
+      WHERE u.id = ?
+    `)
+    .get(userId) as Record<string, unknown> | undefined;
+
+  if (!user) {
+    res.status(404).json({ error: 'User account not found.' });
+    return;
+  }
+
+  const statusHistory = db
+    .prepare('SELECT * FROM account_status_audit_logs WHERE target_user_id = ? ORDER BY id DESC LIMIT 100')
+    .all(userId);
+  const balanceAdjustments = db
+    .prepare(`
+      SELECT ba.*, a.username as admin_username
+      FROM balance_adjustments ba
+      LEFT JOIN admin_users a ON ba.admin_id = a.id
+      WHERE ba.user_id = ? ORDER BY ba.id DESC LIMIT 30
+    `)
+    .all(userId);
+  const recentTrades = db
+    .prepare('SELECT * FROM demo_trades WHERE user_id = ? ORDER BY id DESC LIMIT 30')
+    .all(userId);
+  const recentDeposits = db
+    .prepare('SELECT * FROM deposit_requests WHERE user_id = ? ORDER BY id DESC LIMIT 20')
+    .all(userId);
+  const recentWithdrawals = db
+    .prepare('SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY id DESC LIMIT 20')
+    .all(userId);
+
+  res.json({
+    user: {
+      ...user,
+      permissions: parseAccountPermissions(user.account_permissions_json),
+    },
+    statusHistory,
+    balanceAdjustments,
+    recentTrades,
+    recentDeposits,
+    recentWithdrawals,
+  });
+});
+
+adminRouter.get('/account-status-logs', requireAdmin('audit'), (_req, res) => {
+  const logs = db
+    .prepare('SELECT * FROM account_status_audit_logs ORDER BY id DESC LIMIT 200')
+    .all();
+  res.json({ logs });
 });
 
 adminRouter.patch('/users/:id/kyc', requireAdmin('kyc'), (req: AuthedRequest, res) => {

@@ -11,6 +11,7 @@ import {
 import {
   type AuthedRequest,
   checkAuthRateLimit,
+  formatAccountBlockedMessage,
   hashResetToken,
   requireUser,
   signToken,
@@ -220,7 +221,9 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
   const cleanId = identifier.trim().toLowerCase();
   const user = db
     .prepare(
-      'SELECT id, username, email, password_hash, status, is_demo_sandbox, token_version FROM users WHERE lower(username) = ? OR lower(email) = ?'
+      `SELECT id, username, email, password_hash, status, status_reason, is_permanently_restricted,
+              is_demo_sandbox, token_version
+       FROM users WHERE lower(username) = ? OR lower(email) = ?`
     )
     .get(cleanId, cleanId) as
     | {
@@ -229,6 +232,8 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
         email: string;
         password_hash: string;
         status: string;
+        status_reason: string;
+        is_permanently_restricted: number;
         is_demo_sandbox: number;
         token_version: number;
       }
@@ -238,8 +243,15 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
     res.status(401).json({ error: 'Invalid credentials.' });
     return;
   }
-  if (user.status !== 'ACTIVE') {
-    res.status(403).json({ error: 'Account is suspended. Contact support.' });
+  const normalizedStatus = String(user.status || '').trim().toUpperCase();
+  if (user.is_permanently_restricted === 1 || normalizedStatus !== 'ACTIVE') {
+    res.status(403).json({
+      error: formatAccountBlockedMessage({
+        status: normalizedStatus || 'UNAVAILABLE',
+        status_reason: user.status_reason,
+        is_permanently_restricted: user.is_permanently_restricted,
+      }),
+    });
     return;
   }
 
@@ -259,11 +271,33 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
 // Dedicated sandbox demo session for immediate evaluation of `trader123`
 publicAndUserRouter.post('/auth/demo-session', (_req, res) => {
   const demoUser = db
-    .prepare('SELECT id, username, status, token_version FROM users WHERE username = ? AND is_demo_sandbox = 1')
-    .get('trader123') as { id: number; username: string; status: string; token_version: number } | undefined;
+    .prepare(
+      'SELECT id, username, status, status_reason, is_permanently_restricted, token_version FROM users WHERE username = ? AND is_demo_sandbox = 1'
+    )
+    .get('trader123') as
+    | {
+        id: number;
+        username: string;
+        status: string;
+        status_reason: string;
+        is_permanently_restricted: number;
+        token_version: number;
+      }
+    | undefined;
 
-  if (!demoUser || demoUser.status !== 'ACTIVE') {
+  if (!demoUser) {
     res.status(404).json({ error: 'Demo sandbox account is unavailable.' });
+    return;
+  }
+  const normalizedStatus = String(demoUser.status || '').trim().toUpperCase();
+  if (demoUser.is_permanently_restricted === 1 || normalizedStatus !== 'ACTIVE') {
+    res.status(403).json({
+      error: formatAccountBlockedMessage({
+        status: normalizedStatus || 'UNAVAILABLE',
+        status_reason: demoUser.status_reason,
+        is_permanently_restricted: demoUser.is_permanently_restricted,
+      }),
+    });
     return;
   }
 
@@ -762,6 +796,10 @@ publicAndUserRouter.post('/user/notifications/read', requireUser, (req: AuthedRe
 
 publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
+  if (!req.user!.permissions.canTrade) {
+    res.status(403).json({ error: 'Trading has been restricted on this account by the Super Admin.' });
+    return;
+  }
   const { symbol, direction, amount, durationSeconds, walletType } = req.body ?? {};
 
   if (walletType !== 'DEMO' && walletType !== 'REAL') {
@@ -927,6 +965,10 @@ publicAndUserRouter.get('/trades', requireUser, (req: AuthedRequest, res) => {
 
 publicAndUserRouter.post('/deposits', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
+  if (!req.user!.permissions.canDeposit) {
+    res.status(403).json({ error: 'Deposits have been restricted on this account by the Super Admin.' });
+    return;
+  }
   const { walletType, paymentMethodId, amount, senderAccount, transactionId, screenshotDataUrl } = req.body ?? {};
 
   // Strictly enforce separation: Demo wallet NEVER receives deposits
@@ -1079,6 +1121,10 @@ publicAndUserRouter.get('/deposits', requireUser, (req: AuthedRequest, res) => {
 
 publicAndUserRouter.post('/withdrawals', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
+  if (!req.user!.permissions.canWithdraw) {
+    res.status(403).json({ error: 'Withdrawals have been restricted on this account by the Super Admin.' });
+    return;
+  }
   const { walletType, paymentMethodId, destinationAccount, amount } = req.body ?? {};
 
   if (walletType && walletType !== 'REAL') {

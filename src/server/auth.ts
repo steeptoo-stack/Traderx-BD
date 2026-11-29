@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import QRCode from 'qrcode';
-import { db } from './db.ts';
+import { db, verifyPasswordSync } from './db.ts';
 
 // Ephemeral fallback only when SESSION_SECRET env var is unset
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -173,6 +173,27 @@ export function checkAuthRateLimit(
   return { allowed: true, retryAfterSec: 0 };
 }
 
+export interface AccountPermissions {
+  canTrade: boolean;
+  canDeposit: boolean;
+  canWithdraw: boolean;
+}
+
+export function parseAccountPermissions(raw: unknown): AccountPermissions {
+  const defaults: AccountPermissions = { canTrade: true, canDeposit: true, canWithdraw: true };
+  if (typeof raw !== 'string' || !raw.trim()) return defaults;
+  try {
+    const parsed = JSON.parse(raw) as Partial<AccountPermissions>;
+    return {
+      canTrade: parsed.canTrade !== false,
+      canDeposit: parsed.canDeposit !== false,
+      canWithdraw: parsed.canWithdraw !== false,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
 export interface AuthedRequest extends Request {
   user?: {
     id: number;
@@ -180,6 +201,10 @@ export interface AuthedRequest extends Request {
     username: string;
     email: string;
     status: string;
+    status_reason: string;
+    is_permanently_restricted: number;
+    account_permissions_json: string;
+    permissions: AccountPermissions;
     kyc_status: string;
     is_demo_sandbox: number;
     token_version: number;
@@ -192,6 +217,25 @@ export interface AuthedRequest extends Request {
     roleName: string;
     permissions: string[];
   };
+}
+
+export function formatAccountBlockedMessage(user: {
+  status: string;
+  status_reason?: string | null;
+  is_permanently_restricted?: number | null;
+}): string {
+  const reason = (user.status_reason || '').trim();
+  const suffix = reason ? ` Reason: ${reason}` : '';
+  if (user.is_permanently_restricted === 1) {
+    return `This account has been permanently restricted by the Super Admin.${suffix}`;
+  }
+  if (user.status === 'SUSPENDED') {
+    return `This account has been suspended by the Super Admin.${suffix}`;
+  }
+  if (user.status === 'DISABLED') {
+    return `This account has been disabled by the Super Admin.${suffix}`;
+  }
+  return `This account is currently unavailable (${user.status}).${suffix}`;
 }
 
 export function requireUser(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -208,7 +252,9 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
   }
   const user = db
     .prepare(
-      'SELECT id, account_uid, username, email, status, kyc_status, is_demo_sandbox, token_version, created_at FROM users WHERE id = ?'
+      `SELECT id, account_uid, username, email, status, status_reason, is_permanently_restricted,
+              account_permissions_json, kyc_status, is_demo_sandbox, token_version, created_at
+       FROM users WHERE id = ?`
     )
     .get(payload.userId) as
     | {
@@ -217,6 +263,9 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
         username: string;
         email: string;
         status: string;
+        status_reason: string;
+        is_permanently_restricted: number;
+        account_permissions_json: string;
         kyc_status: string;
         is_demo_sandbox: number;
         token_version: number;
@@ -224,82 +273,140 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
       }
     | undefined;
 
-  if (!user || user.status !== 'ACTIVE') {
-    res.status(403).json({ error: 'User account is suspended or unavailable.' });
+  if (!user) {
+    res.status(401).json({ error: 'Session is no longer valid. Please sign in again.' });
     return;
   }
+
+  const normalizedStatus = String(user.status || '').trim().toUpperCase();
+  if (user.is_permanently_restricted === 1 || normalizedStatus !== 'ACTIVE') {
+    res.status(403).json({
+      error: formatAccountBlockedMessage({
+        status: normalizedStatus || 'UNAVAILABLE',
+        status_reason: user.status_reason,
+        is_permanently_restricted: user.is_permanently_restricted,
+      }),
+    });
+    return;
+  }
+
   const tokenVersion = typeof payload.tv === 'number' ? payload.tv : 1;
   if (tokenVersion !== user.token_version) {
     res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
     return;
   }
-  req.user = user;
+  req.user = {
+    ...user,
+    status: normalizedStatus,
+    permissions: parseAccountPermissions(user.account_permissions_json),
+  };
   next();
+}
+
+function loadAndVerifyAdmin(req: AuthedRequest, res: Response): boolean {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Administrator authentication required.' });
+    return false;
+  }
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken(token);
+  if (!payload || payload.kind !== 'admin') {
+    res.status(401).json({ error: 'Invalid or expired administrator session.' });
+    return false;
+  }
+  const row = db
+    .prepare(`
+      SELECT a.id, a.username, a.email, a.is_active, r.name as role_name, r.permissions_json
+      FROM admin_users a
+      JOIN admin_roles r ON a.role_id = r.id
+      WHERE a.id = ?
+    `)
+    .get(payload.adminId) as
+    | {
+        id: number;
+        username: string;
+        email: string;
+        is_active: number;
+        role_name: string;
+        permissions_json: string;
+      }
+    | undefined;
+
+  if (!row || !row.is_active) {
+    res.status(403).json({ error: 'Administrator account is disabled or missing.' });
+    return false;
+  }
+
+  let permissions: string[] = [];
+  try {
+    permissions = JSON.parse(row.permissions_json);
+  } catch {
+    permissions = [];
+  }
+
+  req.admin = {
+    id: row.id,
+    username: row.username,
+    email: row.email,
+    roleName: row.role_name,
+    permissions,
+  };
+  return true;
 }
 
 export function requireAdmin(requiredPermission?: string) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Administrator authentication required.' });
-      return;
-    }
-    const token = authHeader.slice(7).trim();
-    const payload = verifyToken(token);
-    if (!payload || payload.kind !== 'admin') {
-      res.status(401).json({ error: 'Invalid or expired administrator session.' });
-      return;
-    }
-    const row = db
-      .prepare(`
-        SELECT a.id, a.username, a.email, a.is_active, r.name as role_name, r.permissions_json
-        FROM admin_users a
-        JOIN admin_roles r ON a.role_id = r.id
-        WHERE a.id = ?
-      `)
-      .get(payload.adminId) as
-      | {
-          id: number;
-          username: string;
-          email: string;
-          is_active: number;
-          role_name: string;
-          permissions_json: string;
-        }
-      | undefined;
-
-    if (!row || !row.is_active) {
-      res.status(403).json({ error: 'Administrator account is disabled or missing.' });
-      return;
-    }
-
-    let permissions: string[] = [];
-    try {
-      permissions = JSON.parse(row.permissions_json);
-    } catch {
-      permissions = [];
-    }
-
+    if (!loadAndVerifyAdmin(req, res)) return;
+    const { permissions, roleName } = req.admin!;
     if (
       requiredPermission &&
       !permissions.includes('*') &&
       !permissions.includes(requiredPermission)
     ) {
       res.status(403).json({
-        error: `Insufficient role permissions (${row.role_name}). Required: ${requiredPermission}.`,
+        error: `Insufficient role permissions (${roleName}). Required: ${requiredPermission}.`,
       });
       return;
     }
-
-    req.admin = {
-      id: row.id,
-      username: row.username,
-      email: row.email,
-      roleName: row.role_name,
-      permissions,
-    };
     next();
   };
+}
+
+export function requireSuperAdmin() {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!loadAndVerifyAdmin(req, res)) return;
+    const { roleName, permissions } = req.admin!;
+    if (roleName !== 'SUPER_ADMIN' || !permissions.includes('*')) {
+      res.status(403).json({
+        error:
+          'Super Admin authority required. Only the verified platform Owner / Super Admin may modify account statuses, restrictions, or permissions.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function verifySuperAdminPassword(adminId: number, candidatePassword: string): boolean {
+  if (typeof candidatePassword !== 'string' || !candidatePassword) return false;
+  const row = db
+    .prepare(`
+      SELECT a.password_hash, a.is_active, r.name as role_name
+      FROM admin_users a
+      JOIN admin_roles r ON a.role_id = r.id
+      WHERE a.id = ?
+    `)
+    .get(adminId) as
+    | { password_hash: string; is_active: number; role_name: string }
+    | undefined;
+  if (!row || !row.is_active || row.role_name !== 'SUPER_ADMIN') return false;
+
+  const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
+  if (envPw && envPw.length > 0 && timingSafeEqualStrings(candidatePassword, envPw)) {
+    return true;
+  }
+  return verifyPasswordSync(candidatePassword, row.password_hash);
 }
 
 export function logAdminAudit(
