@@ -201,8 +201,9 @@ export const api = {
       durationSeconds: number;
       walletType: 'DEMO' | 'REAL';
       alignToCandle?: boolean;
+      clientOrderId?: string;
     }) =>
-      request<{ trade: import('./types').TradePosition; balance: number }>(
+      request<{ trade: import('./types').TradePosition; balance: number; availableBalance?: number }>(
         '/api/trades/open',
         { method: 'POST', body: JSON.stringify(body) },
         'user'

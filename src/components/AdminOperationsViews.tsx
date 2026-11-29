@@ -1349,7 +1349,7 @@ export const AdminTradesView: React.FC<{ trades: TradePosition[] }> = ({ trades 
     <div>
       <h2 className="text-lg font-display font-bold text-slate-100">Platform Trading History</h2>
       <p className="text-xs text-slate-400">
-        Live & settled positions executed across the Demo Trading Terminal.
+        Live &amp; settled positions executed across Demo and Real Wallets.
       </p>
     </div>
     <div className="bg-[#111827] border border-slate-800/80 rounded-lg overflow-hidden">
@@ -1361,6 +1361,7 @@ export const AdminTradesView: React.FC<{ trades: TradePosition[] }> = ({ trades 
             <thead className="text-slate-400 border-b border-slate-800/80">
               <tr>
                 <th className="py-2.5 px-3 font-medium">Trade</th>
+                <th className="py-2.5 px-3 font-medium">Wallet</th>
                 <th className="py-2.5 px-3 font-medium">User</th>
                 <th className="py-2.5 px-3 font-medium">Asset</th>
                 <th className="py-2.5 px-3 font-medium">Dir</th>
@@ -1373,8 +1374,9 @@ export const AdminTradesView: React.FC<{ trades: TradePosition[] }> = ({ trades 
             </thead>
             <tbody className="divide-y divide-slate-800/60">
               {trades.map((t) => (
-                <tr key={t.id}>
+                <tr key={`${t.wallet_type || 'DEMO'}-${t.id}`}>
                   <td className="py-2 px-3 font-mono text-slate-400">#{t.id}</td>
+                  <td className="py-2 px-3 font-mono text-slate-300">{t.wallet_type || 'DEMO'}</td>
                   <td className="py-2 px-3 text-slate-200">{t.username}</td>
                   <td className="py-2 px-3 text-slate-200">{t.asset_symbol}</td>
                   <td className={t.direction === 'UP' ? 'py-2 px-3 text-emerald-400' : 'py-2 px-3 text-rose-400'}>

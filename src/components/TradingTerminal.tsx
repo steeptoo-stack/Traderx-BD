@@ -92,6 +92,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
   const [expiryMenuOpen, setExpiryMenuOpen] = useState(false);
   const expiryDropdownRef = useRef<HTMLDivElement | null>(null);
   const lastSettledCheckRef = useRef<number>(0);
+  const submitLockRef = useRef<boolean>(false);
 
   const [openPositions, setOpenPositions] = useState<TradePosition[]>([]);
   const [closedPositions, setClosedPositions] = useState<TradePosition[]>([]);
@@ -213,11 +214,48 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     selectedAsset?.base_price ||
     0;
 
+  const isRealUnlocked = userSession?.realWallet?.is_unlocked === 1;
+  const isSandboxAccount = userSession?.user?.is_demo_sandbox === 1;
+  const canAccountTrade = userSession?.user?.permissions?.canTrade !== false;
+  const realTotalBalance = userSession?.realWallet?.balance ?? 0;
+  const realReservedBalance = userSession?.realWallet?.locked_balance ?? 0;
+  const realAvailableBalance = Math.max(
+    0,
+    Number((realTotalBalance - realReservedBalance).toFixed(2))
+  );
+  const demoBalance = userSession?.demoAccount?.balance ?? 0;
+  const activeWalletBalance = walletMode === 'REAL' ? realAvailableBalance : demoBalance;
+
+  const realModeBlockedReason = useMemo(() => {
+    if (!userSession) return null;
+    if (!canAccountTrade) {
+      return 'Trading has been restricted on this account by the Super Admin.';
+    }
+    if (walletMode !== 'REAL') return null;
+    if (isSandboxAccount) {
+      return 'Demo sandbox sessions cannot trade in Real Wallet mode. Switch to Demo Wallet or sign in with your account.';
+    }
+    if (!isRealUnlocked) {
+      return 'Your Real Wallet is currently locked. Contact the Super Admin to unlock Real Wallet trading.';
+    }
+    return null;
+  }, [userSession, canAccountTrade, walletMode, isSandboxAccount, isRealUnlocked]);
+
+  const visibleOpenPositions = useMemo(
+    () => openPositions.filter((p) => (p.wallet_type || 'DEMO') === walletMode),
+    [openPositions, walletMode]
+  );
+
+  const visibleClosedPositions = useMemo(
+    () => closedPositions.filter((p) => (p.wallet_type || 'DEMO') === walletMode),
+    [closedPositions, walletMode]
+  );
+
   const trackedTrade = useMemo(() => {
-    const sameSymbol = openPositions.filter((p) => p.asset_symbol === selectedAsset?.symbol);
-    const list = sameSymbol.length > 0 ? sameSymbol : openPositions;
+    const sameSymbol = visibleOpenPositions.filter((p) => p.asset_symbol === selectedAsset?.symbol);
+    const list = sameSymbol.length > 0 ? sameSymbol : visibleOpenPositions;
     return list.length > 0 ? list[0] : null;
-  }, [openPositions, selectedAsset?.symbol]);
+  }, [visibleOpenPositions, selectedAsset?.symbol]);
 
   const selectedExpiryOption =
     EXPIRATION_OPTIONS.find((o) => o.seconds === durationSeconds) || EXPIRATION_OPTIONS[3];
@@ -235,7 +273,13 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     setErrorMsg(null);
   };
 
+  useEffect(() => {
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+  }, [walletMode]);
+
   const handleOpenTrade = async (direction: 'UP' | 'DOWN') => {
+    if (submitLockRef.current || submitting) return;
     setErrorMsg(null);
     setFeedbackMsg(null);
 
@@ -244,11 +288,22 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
       return;
     }
 
-    if (walletMode === 'REAL') {
-      setErrorMsg(
-        'Real-money trading requires regulatory authorization and KYC verification. Switch to Demo Wallet to place practice orders.'
-      );
+    if (!canAccountTrade) {
+      setErrorMsg('Trading has been restricted on this account by the Super Admin.');
       return;
+    }
+
+    if (walletMode === 'REAL') {
+      if (isSandboxAccount) {
+        setErrorMsg('Demo sandbox sessions cannot execute Real Wallet orders.');
+        return;
+      }
+      if (!isRealUnlocked) {
+        setErrorMsg(
+          'Your Real Wallet is currently locked. Ask the Super Admin to unlock your Real Wallet before placing live trades.'
+        );
+        return;
+      }
     }
 
     if (!amountValid) {
@@ -258,11 +313,21 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
       return;
     }
 
-    if (userSession.demoAccount.balance < parsedAmount) {
-      setErrorMsg('Insufficient Demo Wallet balance.');
+    if (activeWalletBalance < parsedAmount) {
+      setErrorMsg(
+        walletMode === 'REAL'
+          ? 'Insufficient available Real Wallet balance for this trade.'
+          : 'Insufficient Demo Wallet balance.'
+      );
       return;
     }
 
+    const clientOrderId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const res = await api.user.openTrade({
@@ -270,24 +335,36 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
         direction,
         amount: parsedAmount,
         durationSeconds,
-        walletType: 'DEMO',
+        walletType: walletMode,
         alignToCandle: true,
+        clientOrderId,
       });
+      const tradeWithWallet: TradePosition = {
+        ...res.trade,
+        wallet_type: res.trade.wallet_type || walletMode,
+      };
       // Immediately render this new entry marker on the chart without waiting for reload
       setOpenPositions((prev) => [
-        res.trade,
-        ...prev.filter((existing) => existing.id !== res.trade.id),
+        tradeWithWallet,
+        ...prev.filter(
+          (existing) =>
+            !(
+              existing.id === tradeWithWallet.id &&
+              (existing.wallet_type || 'DEMO') === (tradeWithWallet.wallet_type || walletMode)
+            )
+        ),
       ]);
       setFeedbackMsg(
-        `${direction === 'UP' ? 'BUY' : 'SELL'} ${selectedAsset.symbol} @ ${formatPrice(
+        `${direction === 'UP' ? 'BUY' : 'SELL'} [${walletMode}] ${selectedAsset.symbol} @ ${formatPrice(
           res.trade.entry_price
         )} · Closes ${formatClockTime(res.trade.expires_at)}`
       );
-      setSubmitting(false);
       void loadTrades();
       onRefreshUser();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to execute order.');
+    } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -312,8 +389,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             hasSufficientHistory={activeSeries.hasSufficientHistory}
             loading={activeSeries.loading}
             serverTimeOffsetSec={serverTimeOffsetSec}
-            openPositions={openPositions}
-            closedPositions={closedPositions}
+            openPositions={visibleOpenPositions}
+            closedPositions={visibleClosedPositions}
           />
         </div>
 
@@ -512,21 +589,19 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           </div>
 
           {/* Alerts */}
-          {walletMode === 'REAL' && !compliance.realTradingEnabled && (
+          {realModeBlockedReason && (
             <div className="p-1.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[10.5px] text-amber-200 flex items-center justify-between gap-2">
-              <span className="truncate">
-                {userSession?.realWallet.is_unlocked === 1
-                  ? 'Real Wallet is unlocked for withdrawals; live trade execution is reserved for Demo.'
-                  : 'Real Wallet locked pending admin unlock.'}
-              </span>
+              <span className="truncate">{realModeBlockedReason}</span>
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onChangeWalletMode('DEMO')}
-                  className="text-blue-300 font-semibold hover:underline cursor-pointer"
-                >
-                  DEMO
-                </button>
+                {walletMode === 'REAL' && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeWalletMode('DEMO')}
+                    className="text-blue-300 font-semibold hover:underline cursor-pointer"
+                  >
+                    DEMO
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onNavigateDeposit}
@@ -553,7 +628,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              disabled={submitting || walletMode === 'REAL'}
+              disabled={submitting || Boolean(realModeBlockedReason)}
               onClick={() => handleOpenTrade('UP')}
               className="flex items-center justify-center gap-1.5 py-2 min-h-[42px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm transition-all whitespace-nowrap cursor-pointer"
             >
@@ -562,7 +637,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             </button>
             <button
               type="button"
-              disabled={submitting || walletMode === 'REAL'}
+              disabled={submitting || Boolean(realModeBlockedReason)}
               onClick={() => handleOpenTrade('DOWN')}
               className="flex items-center justify-center gap-1.5 py-2 min-h-[42px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm transition-all whitespace-nowrap cursor-pointer"
             >
@@ -579,8 +654,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
           <div className="flex items-center gap-1 overflow-x-auto">
             {(
               [
-                { key: 'OPEN', label: `Open (${openPositions.length})` },
-                { key: 'CLOSED', label: `Closed (${closedPositions.length})` },
+                { key: 'OPEN', label: `Open (${visibleOpenPositions.length})` },
+                { key: 'CLOSED', label: `Closed (${visibleClosedPositions.length})` },
                 { key: 'HISTORY', label: `History (${history.length})` },
               ] as const
             ).map((tab) => (
@@ -599,7 +674,9 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             ))}
           </div>
           <span className="text-[11px] text-slate-500 font-mono">
-            {walletMode === 'DEMO' ? 'Demo Wallet' : 'Real Wallet'}
+            {walletMode === 'DEMO'
+              ? 'Demo Wallet'
+              : `Real Wallet · Avail ${formatBDT(realAvailableBalance)}`}
           </span>
         </div>
 
@@ -609,7 +686,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
               Sign in to view your live and historical trades.
             </div>
           ) : activeDockTab === 'OPEN' ? (
-            openPositions.length === 0 ? (
+            visibleOpenPositions.length === 0 ? (
               <div className="p-5 text-center text-xs text-slate-500">
                 No open positions right now. Choose an expiry and tap BUY or SELL to open a trade.
               </div>
@@ -627,14 +704,14 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {openPositions.map((pos) => {
+                  {visibleOpenPositions.map((pos) => {
                     const remaining = Math.max(0, pos.expires_at - nowSec);
                     const liveP = livePrices[pos.asset_symbol] ?? pos.entry_price;
                     const winning =
                       (pos.direction === 'UP' && liveP > pos.entry_price) ||
                       (pos.direction === 'DOWN' && liveP < pos.entry_price);
                     return (
-                      <tr key={pos.id} className="hover:bg-slate-800/25">
+                      <tr key={`${pos.wallet_type || 'DEMO'}-${pos.id}`} className="hover:bg-slate-800/25">
                         <td className="py-2 px-3.5 font-semibold text-slate-200 whitespace-nowrap">
                           {pos.asset_symbol}
                         </td>
@@ -671,7 +748,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
               </table>
             )
           ) : activeDockTab === 'CLOSED' ? (
-            closedPositions.length === 0 ? (
+            visibleClosedPositions.length === 0 ? (
               <div className="p-5 text-center text-xs text-slate-500">
                 No closed positions recorded yet.
               </div>
@@ -689,8 +766,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {closedPositions.map((pos) => (
-                    <tr key={pos.id} className="hover:bg-slate-800/25">
+                  {visibleClosedPositions.map((pos) => (
+                    <tr key={`${pos.wallet_type || 'DEMO'}-${pos.id}`} className="hover:bg-slate-800/25">
                       <td className="py-2 px-3.5 font-semibold text-slate-200 whitespace-nowrap">
                         {pos.asset_symbol}
                       </td>

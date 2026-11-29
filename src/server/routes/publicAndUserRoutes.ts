@@ -755,10 +755,13 @@ publicAndUserRouter.get('/user/rewards', requireUser, (req: AuthedRequest, res) 
         COUNT(*) as totalTrades,
         SUM(CASE WHEN status = 'WON' THEN 1 ELSE 0 END) as wonTrades,
         COALESCE(SUM(amount), 0) as totalVolume
-      FROM demo_trades
-      WHERE user_id = ?
+      FROM (
+        SELECT status, amount FROM demo_trades WHERE user_id = ?
+        UNION ALL
+        SELECT status, amount FROM real_orders WHERE user_id = ?
+      )
     `)
-    .get(userId) as { totalTrades: number; wonTrades: number | null; totalVolume: number };
+    .get(userId, userId) as { totalTrades: number; wonTrades: number | null; totalVolume: number };
 
   const approvedDeposits = (
     db
@@ -850,25 +853,16 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
     res.status(403).json({ error: 'Trading has been restricted on this account by the Super Admin.' });
     return;
   }
-  const { symbol, direction, amount, durationSeconds, walletType } = req.body ?? {};
+  const { symbol, direction, amount, durationSeconds, walletType, clientOrderId } = req.body ?? {};
 
   if (walletType !== 'DEMO' && walletType !== 'REAL') {
     res.status(400).json({ error: 'Invalid wallet type.' });
     return;
   }
 
-  if (walletType === 'REAL') {
-    const realTradingEnabled = getSetting('real_trading_enabled', 'false') === 'true';
-    const realMoneyEnabled = getSetting('real_money_enabled', 'false') === 'true';
-    if (!realTradingEnabled || !realMoneyEnabled) {
-      res.status(403).json({
-        error:
-          'Real-money trading is disabled until all legal, regulatory, KYC/AML, and verified payment requirements are fulfilled.',
-      });
-      return;
-    }
+  if (walletType === 'REAL' && req.user!.is_demo_sandbox === 1) {
     res.status(403).json({
-      error: 'Real-money order execution requires active regulatory clearance.',
+      error: 'Demo sandbox accounts cannot execute Real Wallet trades. Sign in with your verified account.',
     });
     return;
   }
@@ -882,12 +876,13 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
   const minTrade = getNumericSetting('min_trade', 30);
   const maxTrade = getNumericSetting('max_trade', 3000);
 
-  if (!Number.isFinite(parsedAmount) || parsedAmount < minTrade || parsedAmount > maxTrade) {
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount < minTrade || parsedAmount > maxTrade) {
     res.status(400).json({
       error: `Trade amount must be between ৳${minTrade.toLocaleString('en-BD')} and ৳${maxTrade.toLocaleString('en-BD')}.`,
     });
     return;
   }
+  const cleanAmount = Number(parsedAmount.toFixed(2));
 
   const parsedDuration = Number(durationSeconds);
   const allowedDurations = [5, 15, 30, 60, 120, 300, 600];
@@ -912,75 +907,221 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
     return;
   }
 
+  const cleanIdempotencyKey =
+    typeof clientOrderId === 'string' && clientOrderId.trim().length >= 8 && clientOrderId.trim().length <= 100
+      ? `${userId}:${walletType}:${clientOrderId.trim()}`
+      : null;
+
   const alignToCandle = req.body?.alignToCandle !== false;
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresAt = alignToCandle
     ? (Math.floor(nowSec / parsedDuration) + 1) * parsedDuration
     : nowSec + parsedDuration;
-  const potentialPayout = Number((parsedAmount * (1 + asset.payout_rate)).toFixed(2));
+  const potentialPayout = Number((cleanAmount * (1 + asset.payout_rate)).toFixed(2));
 
   try {
     let createdTrade: Record<string, unknown> = {};
     let newBalance = 0;
+    let newAvailableBalance = 0;
 
     const tx = db.transaction(() => {
-      const demo = db
-        .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
-        .get(userId) as { balance: number } | undefined;
+      db.prepare('DELETE FROM trade_idempotency WHERE created_at < ?').run(nowSec - 3600);
 
-      if (!demo || demo.balance < parsedAmount) {
-        throw new Error('INSUFFICIENT_DEMO_BALANCE');
+      if (cleanIdempotencyKey) {
+        const existingKey = db
+          .prepare('SELECT trade_id FROM trade_idempotency WHERE idempotency_key = ? AND user_id = ?')
+          .get(cleanIdempotencyKey, userId) as { trade_id: number } | undefined;
+        if (existingKey) {
+          throw new Error('DUPLICATE_TRADE');
+        }
+      } else {
+        const recentDuplicate = db
+          .prepare(
+            walletType === 'REAL'
+              ? `SELECT id FROM real_orders
+                 WHERE user_id = ? AND asset_id = ? AND direction = ? AND amount = ? AND expires_at = ? AND opened_at >= ?
+                 LIMIT 1`
+              : `SELECT id FROM demo_trades
+                 WHERE user_id = ? AND asset_id = ? AND direction = ? AND amount = ? AND expires_at = ? AND opened_at >= ?
+                 LIMIT 1`
+          )
+          .get(userId, asset.id, direction, cleanAmount, expiresAt, nowSec - 1) as { id: number } | undefined;
+        if (recentDuplicate) {
+          throw new Error('DUPLICATE_TRADE');
+        }
       }
 
-      db.prepare(`
-        UPDATE demo_accounts
-        SET balance = ROUND(balance - ?, 2), updated_at = datetime('now')
-        WHERE user_id = ?
-      `).run(parsedAmount, userId);
+      if (walletType === 'REAL') {
+        const wallet = db
+          .prepare('SELECT balance, locked_balance, is_unlocked FROM wallets WHERE user_id = ?')
+          .get(userId) as { balance: number; locked_balance: number; is_unlocked: number } | undefined;
 
-      newBalance = Number((demo.balance - parsedAmount).toFixed(2));
+        if (!wallet || wallet.is_unlocked !== 1) {
+          throw new Error('REAL_WALLET_LOCKED');
+        }
 
-      const insertRes = db
-        .prepare(`
-          INSERT INTO demo_trades (
-            user_id, asset_id, asset_symbol, direction, amount, payout_rate,
-            potential_payout, entry_price, duration_seconds, status, opened_at, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
-        `)
-        .run(
+        const totalBefore = Number((wallet.balance || 0).toFixed(2));
+        const reserved = Number((wallet.locked_balance || 0).toFixed(2));
+        const availableBefore = Number(Math.max(0, totalBefore - reserved).toFixed(2));
+
+        if (availableBefore < cleanAmount || totalBefore < cleanAmount) {
+          throw new Error('INSUFFICIENT_REAL_BALANCE');
+        }
+
+        const upd = db
+          .prepare(`
+            UPDATE wallets
+            SET balance = ROUND(balance - ?, 2),
+                updated_at = datetime('now')
+            WHERE user_id = ?
+              AND is_unlocked = 1
+              AND ROUND(balance - COALESCE(locked_balance, 0), 2) >= ?
+              AND ROUND(balance - ?, 2) >= 0
+          `)
+          .run(cleanAmount, userId, cleanAmount, cleanAmount);
+
+        if (upd.changes !== 1) {
+          throw new Error('INSUFFICIENT_REAL_BALANCE');
+        }
+
+        newBalance = Number((totalBefore - cleanAmount).toFixed(2));
+        newAvailableBalance = Number(Math.max(0, newBalance - reserved).toFixed(2));
+
+        const insertRes = db
+          .prepare(`
+            INSERT INTO real_orders (
+              user_id, asset_id, asset_symbol, direction, amount, payout_rate,
+              entry_price, duration_seconds, status, opened_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+          `)
+          .run(
+            userId,
+            asset.id,
+            asset.symbol,
+            direction,
+            cleanAmount,
+            asset.payout_rate,
+            entryPrice,
+            parsedDuration,
+            nowSec,
+            expiresAt
+          );
+        const insertedId = Number(insertRes.lastInsertRowid);
+
+        if (cleanIdempotencyKey) {
+          db.prepare(
+            'INSERT INTO trade_idempotency (idempotency_key, user_id, wallet_type, trade_id, created_at) VALUES (?, ?, \'REAL\', ?, ?)'
+          ).run(cleanIdempotencyKey, userId, insertedId, nowSec);
+        }
+
+        const row = db
+          .prepare(
+            "SELECT *, ROUND(amount * (1 + payout_rate), 2) as potential_payout, 'REAL' as wallet_type FROM real_orders WHERE id = ?"
+          )
+          .get(insertedId) as Record<string, unknown>;
+        createdTrade = row;
+
+        db.prepare(`
+          INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+          VALUES ('USER', ?, 'TRADE_OPENED', ?, ?)
+        `).run(
           userId,
-          asset.id,
-          asset.symbol,
-          direction,
-          parsedAmount,
-          asset.payout_rate,
-          potentialPayout,
-          entryPrice,
-          parsedDuration,
-          nowSec,
-          expiresAt
+          `[Real] Trade Opened (${asset.symbol})`,
+          `Real Wallet ${direction} position opened for ৳${cleanAmount.toLocaleString('en-BD')} at ${entryPrice} (${parsedDuration}s expiry).`
         );
+      } else {
+        const demo = db
+          .prepare('SELECT balance FROM demo_accounts WHERE user_id = ?')
+          .get(userId) as { balance: number } | undefined;
 
-      createdTrade = db
-        .prepare('SELECT * FROM demo_trades WHERE id = ?')
-        .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
+        if (!demo || demo.balance < cleanAmount) {
+          throw new Error('INSUFFICIENT_DEMO_BALANCE');
+        }
 
-      db.prepare(`
-        INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
-        VALUES ('USER', ?, 'TRADE_OPENED', ?, ?)
-      `).run(
-        userId,
-        `Trade Opened (${asset.symbol})`,
-        `${direction} position opened for ৳${parsedAmount.toLocaleString('en-BD')} at ${entryPrice} (${parsedDuration}s expiry).`
-      );
+        const upd = db
+          .prepare(`
+            UPDATE demo_accounts
+            SET balance = ROUND(balance - ?, 2), updated_at = datetime('now')
+            WHERE user_id = ? AND ROUND(balance - ?, 2) >= 0
+          `)
+          .run(cleanAmount, userId, cleanAmount);
+
+        if (upd.changes !== 1) {
+          throw new Error('INSUFFICIENT_DEMO_BALANCE');
+        }
+
+        newBalance = Number((demo.balance - cleanAmount).toFixed(2));
+        newAvailableBalance = newBalance;
+
+        const insertRes = db
+          .prepare(`
+            INSERT INTO demo_trades (
+              user_id, asset_id, asset_symbol, direction, amount, payout_rate,
+              potential_payout, entry_price, duration_seconds, status, opened_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+          `)
+          .run(
+            userId,
+            asset.id,
+            asset.symbol,
+            direction,
+            cleanAmount,
+            asset.payout_rate,
+            potentialPayout,
+            entryPrice,
+            parsedDuration,
+            nowSec,
+            expiresAt
+          );
+        const insertedId = Number(insertRes.lastInsertRowid);
+
+        if (cleanIdempotencyKey) {
+          db.prepare(
+            'INSERT INTO trade_idempotency (idempotency_key, user_id, wallet_type, trade_id, created_at) VALUES (?, ?, \'DEMO\', ?, ?)'
+          ).run(cleanIdempotencyKey, userId, insertedId, nowSec);
+        }
+
+        createdTrade = db
+          .prepare("SELECT *, 'DEMO' as wallet_type FROM demo_trades WHERE id = ?")
+          .get(insertedId) as Record<string, unknown>;
+
+        db.prepare(`
+          INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+          VALUES ('USER', ?, 'TRADE_OPENED', ?, ?)
+        `).run(
+          userId,
+          `Trade Opened (${asset.symbol})`,
+          `${direction} position opened for ৳${cleanAmount.toLocaleString('en-BD')} at ${entryPrice} (${parsedDuration}s expiry).`
+        );
+      }
     });
 
     tx();
-    res.status(201).json({ trade: createdTrade, balance: newBalance });
+    res.status(201).json({
+      trade: createdTrade,
+      balance: newBalance,
+      availableBalance: newAvailableBalance,
+    });
   } catch (err: unknown) {
-    if (err instanceof Error && err.message === 'INSUFFICIENT_DEMO_BALANCE') {
-      res.status(400).json({ error: 'Insufficient Demo Wallet balance for this trade.' });
-      return;
+    if (err instanceof Error) {
+      if (err.message === 'REAL_WALLET_LOCKED') {
+        res.status(403).json({
+          error: 'Your Real Wallet is currently locked. Contact the Super Admin to unlock Real Wallet trading.',
+        });
+        return;
+      }
+      if (err.message === 'INSUFFICIENT_REAL_BALANCE') {
+        res.status(400).json({ error: 'Insufficient available Real Wallet balance for this trade.' });
+        return;
+      }
+      if (err.message === 'INSUFFICIENT_DEMO_BALANCE') {
+        res.status(400).json({ error: 'Insufficient Demo Wallet balance for this trade.' });
+        return;
+      }
+      if (err.message === 'DUPLICATE_TRADE') {
+        res.status(409).json({ error: 'Duplicate trade submission ignored.' });
+        return;
+      }
     }
     res.status(500).json({ error: 'Unable to execute trade.' });
   }
@@ -992,11 +1133,42 @@ publicAndUserRouter.get('/trades', requireUser, (req: AuthedRequest, res) => {
   marketEngine.settleDueTrades(nowSec);
 
   const openPositions = db
-    .prepare("SELECT * FROM demo_trades WHERE user_id = ? AND status = 'OPEN' ORDER BY id DESC")
-    .all(userId);
+    .prepare(`
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate, potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'DEMO' as wallet_type
+      FROM demo_trades
+      WHERE user_id = ? AND status = 'OPEN'
+      UNION ALL
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate,
+             ROUND(amount * (1 + payout_rate), 2) as potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'REAL' as wallet_type
+      FROM real_orders
+      WHERE user_id = ? AND status = 'OPEN'
+      ORDER BY opened_at DESC, id DESC
+    `)
+    .all(userId, userId);
+
   const closedPositions = db
-    .prepare("SELECT * FROM demo_trades WHERE user_id = ? AND status != 'OPEN' ORDER BY id DESC LIMIT 50")
-    .all(userId);
+    .prepare(`
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate, potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'DEMO' as wallet_type
+      FROM demo_trades
+      WHERE user_id = ? AND status != 'OPEN'
+      UNION ALL
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate,
+             ROUND(amount * (1 + payout_rate), 2) as potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'REAL' as wallet_type
+      FROM real_orders
+      WHERE user_id = ? AND status != 'OPEN'
+      ORDER BY settled_at DESC, id DESC
+      LIMIT 50
+    `)
+    .all(userId, userId);
+
   const history = db
     .prepare('SELECT * FROM trading_history WHERE user_id = ? ORDER BY id DESC LIMIT 60')
     .all(userId);

@@ -913,8 +913,20 @@ adminRouter.get('/users/:id/history', requireAdmin('users:read'), (req, res) => 
     `)
     .all(userId);
   const recentTrades = db
-    .prepare('SELECT * FROM demo_trades WHERE user_id = ? ORDER BY id DESC LIMIT 30')
-    .all(userId);
+    .prepare(`
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate, potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'DEMO' as wallet_type
+      FROM demo_trades WHERE user_id = ?
+      UNION ALL
+      SELECT id, user_id, asset_id, asset_symbol, direction, amount, payout_rate,
+             ROUND(amount * (1 + payout_rate), 2) as potential_payout,
+             entry_price, exit_price, duration_seconds, status, profit_loss, opened_at, expires_at, settled_at,
+             'REAL' as wallet_type
+      FROM real_orders WHERE user_id = ?
+      ORDER BY opened_at DESC, id DESC LIMIT 30
+    `)
+    .all(userId, userId);
   const recentDeposits = db
     .prepare('SELECT * FROM deposit_requests WHERE user_id = ? ORDER BY id DESC LIMIT 20')
     .all(userId);
@@ -2588,10 +2600,21 @@ adminRouter.post('/withdrawals/:id/reject', requireAdmin('withdrawals'), (req: A
 adminRouter.get('/trades', requireAdmin('trades:read'), (_req, res) => {
   const trades = db
     .prepare(`
-      SELECT t.*, u.username
-      FROM demo_trades t
-      JOIN users u ON t.user_id = u.id
-      ORDER BY t.id DESC LIMIT 150
+      SELECT * FROM (
+        SELECT t.id, t.user_id, t.asset_id, t.asset_symbol, t.direction, t.amount, t.payout_rate,
+               t.potential_payout, t.entry_price, t.exit_price, t.duration_seconds, t.status,
+               t.profit_loss, t.opened_at, t.expires_at, t.settled_at, u.username, 'DEMO' as wallet_type
+        FROM demo_trades t
+        JOIN users u ON t.user_id = u.id
+        UNION ALL
+        SELECT r.id, r.user_id, r.asset_id, r.asset_symbol, r.direction, r.amount, r.payout_rate,
+               ROUND(r.amount * (1 + r.payout_rate), 2) as potential_payout,
+               r.entry_price, r.exit_price, r.duration_seconds, r.status,
+               r.profit_loss, r.opened_at, r.expires_at, r.settled_at, u.username, 'REAL' as wallet_type
+        FROM real_orders r
+        JOIN users u ON r.user_id = u.id
+      )
+      ORDER BY opened_at DESC, id DESC LIMIT 150
     `)
     .all();
   res.json({ trades });

@@ -228,6 +228,7 @@ export interface TradePosition {
   opened_at: number;
   expires_at: number;
   settled_at: number | null;
+  wallet_type?: 'DEMO' | 'REAL';
 }
 
 export interface TradingHistoryEntry {

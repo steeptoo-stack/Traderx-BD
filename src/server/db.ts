@@ -305,6 +305,16 @@ export function initDatabase() {
       settled_at INTEGER
     );
 
+    CREATE INDEX IF NOT EXISTS idx_real_orders_user_status ON real_orders(user_id, status, expires_at);
+
+    CREATE TABLE IF NOT EXISTS trade_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      wallet_type TEXT NOT NULL CHECK (wallet_type IN ('DEMO', 'REAL')),
+      trade_id INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS trading_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

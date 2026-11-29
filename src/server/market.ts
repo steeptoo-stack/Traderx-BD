@@ -197,15 +197,22 @@ export class MarketEngine {
   }
 
   settleDueTrades(nowSec = Math.floor(Date.now() / 1000)) {
-    const expired = db
+    const expiredDemo = db
       .prepare("SELECT * FROM demo_trades WHERE status = 'OPEN' AND expires_at <= ?")
       .all(nowSec) as OpenTradeRow[];
 
-    if (expired.length === 0) return;
+    const expiredReal = db
+      .prepare(
+        "SELECT *, ROUND(amount * (1 + payout_rate), 2) as potential_payout FROM real_orders WHERE status = 'OPEN' AND expires_at <= ?"
+      )
+      .all(nowSec) as OpenTradeRow[];
+
+    if (expiredDemo.length === 0 && expiredReal.length === 0) return;
 
     const settledEvents: Array<{
       tradeId: number;
       userId: number;
+      walletType: 'DEMO' | 'REAL';
       assetSymbol: string;
       outcome: string;
       profitLoss: number;
@@ -214,7 +221,7 @@ export class MarketEngine {
     }> = [];
 
     const settleTx = db.transaction(() => {
-      for (const trade of expired) {
+      for (const trade of expiredDemo) {
         const exitPrice = this.getCurrentPrice(trade.asset_id) ?? trade.entry_price;
         let outcome: 'WON' | 'LOST' | 'REFUNDED' = 'LOST';
         let creditAmount = 0;
@@ -233,11 +240,14 @@ export class MarketEngine {
           profitLoss = Number((trade.amount * trade.payout_rate).toFixed(2));
         }
 
-        db.prepare(`
-          UPDATE demo_trades
-          SET exit_price = ?, status = ?, profit_loss = ?, settled_at = ?
-          WHERE id = ? AND status = 'OPEN'
-        `).run(exitPrice, outcome, profitLoss, nowSec, trade.id);
+        const upd = db
+          .prepare(`
+            UPDATE demo_trades
+            SET exit_price = ?, status = ?, profit_loss = ?, settled_at = ?
+            WHERE id = ? AND status = 'OPEN'
+          `)
+          .run(exitPrice, outcome, profitLoss, nowSec, trade.id);
+        if (upd.changes !== 1) continue;
 
         if (creditAmount > 0) {
           db.prepare(`
@@ -299,11 +309,102 @@ export class MarketEngine {
         settledEvents.push({
           tradeId: trade.id,
           userId: trade.user_id,
+          walletType: 'DEMO',
           assetSymbol: trade.asset_symbol,
           outcome,
           profitLoss,
           exitPrice,
           newBalance: acct.balance,
+        });
+      }
+
+      for (const trade of expiredReal) {
+        const exitPrice = this.getCurrentPrice(trade.asset_id) ?? trade.entry_price;
+        let outcome: 'WON' | 'LOST' | 'REFUNDED' = 'LOST';
+        let creditAmount = 0;
+        let profitLoss = -trade.amount;
+
+        if (exitPrice === trade.entry_price) {
+          outcome = 'REFUNDED';
+          creditAmount = trade.amount;
+          profitLoss = 0;
+        } else if (
+          (trade.direction === 'UP' && exitPrice > trade.entry_price) ||
+          (trade.direction === 'DOWN' && exitPrice < trade.entry_price)
+        ) {
+          outcome = 'WON';
+          creditAmount = Number((trade.amount * (1 + trade.payout_rate)).toFixed(2));
+          profitLoss = Number((trade.amount * trade.payout_rate).toFixed(2));
+        }
+
+        const upd = db
+          .prepare(`
+            UPDATE real_orders
+            SET exit_price = ?, status = ?, profit_loss = ?, settled_at = ?
+            WHERE id = ? AND status = 'OPEN'
+          `)
+          .run(exitPrice, outcome, profitLoss, nowSec, trade.id);
+        if (upd.changes !== 1) continue;
+
+        if (creditAmount > 0) {
+          db.prepare(`
+            UPDATE wallets
+            SET balance = ROUND(balance + ?, 2),
+                updated_at = datetime('now')
+            WHERE user_id = ?
+          `).run(creditAmount, trade.user_id);
+        }
+
+        const wallet = db
+          .prepare('SELECT balance, locked_balance FROM wallets WHERE user_id = ?')
+          .get(trade.user_id) as { balance: number; locked_balance: number } | undefined;
+        const balanceAfter = Number((wallet?.balance ?? 0).toFixed(2));
+
+        db.prepare(`
+          INSERT INTO trading_history (
+            user_id, wallet_type, trade_ref_id, asset_symbol, direction,
+            amount, entry_price, exit_price, outcome, profit_loss, balance_after
+          ) VALUES (?, 'REAL', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          trade.user_id,
+          trade.id,
+          trade.asset_symbol,
+          trade.direction,
+          trade.amount,
+          trade.entry_price,
+          exitPrice,
+          outcome,
+          profitLoss,
+          balanceAfter
+        );
+
+        const title =
+          outcome === 'WON'
+            ? `[Real] Trade Won (${trade.asset_symbol})`
+            : outcome === 'REFUNDED'
+            ? `[Real] Trade Refunded (${trade.asset_symbol})`
+            : `[Real] Trade Closed (${trade.asset_symbol})`;
+        const msg =
+          outcome === 'WON'
+            ? `Real Wallet ${trade.direction} position settled in-the-money. Net profit: +৳${profitLoss.toLocaleString('en-BD')}.`
+            : outcome === 'REFUNDED'
+            ? `Real Wallet ${trade.direction} position settled at entry price. Stake ৳${trade.amount.toLocaleString('en-BD')} refunded.`
+            : `Real Wallet ${trade.direction} position closed out-of-the-money at ${exitPrice}.`;
+
+        db.prepare(`
+          INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+          VALUES ('USER', ?, 'TRADE_CLOSED', ?, ?)
+        `).run(trade.user_id, title, msg);
+
+        settledEvents.push({
+          tradeId: trade.id,
+          userId: trade.user_id,
+          walletType: 'REAL',
+          assetSymbol: trade.asset_symbol,
+          outcome,
+          profitLoss,
+          exitPrice,
+          newBalance: balanceAfter,
         });
       }
     });
