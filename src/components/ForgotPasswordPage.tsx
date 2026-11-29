@@ -44,105 +44,99 @@ export const ForgotPasswordPage: React.FC<ForgotPasswordPageProps> = ({
   };
 
   return (
-    <div className="min-h-[70vh] flex items-center justify-center py-8 px-2">
-      <div className="w-full max-w-md bg-[#111827] border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6">
-        {/* Branding Header */}
-        <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="text-sm font-display font-bold tracking-tight text-slate-100">
-                TRADERX BD
-              </div>
-              <div className="text-[11px] font-medium text-blue-400">
-                Account Security Recovery
-              </div>
-            </div>
+    <div className="min-h-screen w-full bg-[#FFFFFF] text-slate-900 flex flex-col justify-center px-4 py-8 sm:px-6">
+      <div className="w-full max-w-[400px] mx-auto space-y-6">
+        <div className="text-center space-y-2">
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 mx-auto">
+            <ShieldCheck className="w-6 h-6" />
+          </div>
+          <div className="text-xl font-display font-bold tracking-tight text-slate-900">
+            TRADERX BD
           </div>
         </div>
 
-        <div className="space-y-1.5">
-          <h1 className="text-xl font-display font-bold text-slate-100">
-            Forgot Your Password?
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-            Enter your registered email address to receive a password reset link.
-          </p>
-        </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-display font-bold text-slate-900">
+              Forgot Your Password?
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
+              Enter your registered email address to receive a password reset link.
+            </p>
+          </div>
 
-        {successMsg ? (
-          <div className="space-y-4">
-            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="text-xs sm:text-sm text-emerald-200 leading-relaxed">
-                  {successMsg}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  Reset links remain valid for 15 minutes and can only be used once.
-                </p>
+          {successMsg ? (
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-xs sm:text-sm text-emerald-900 leading-relaxed">
+                    {successMsg}
+                  </p>
+                  <p className="text-[11px] text-emerald-700">
+                    Reset links expire in 15 minutes and can only be used once.
+                  </p>
+                </div>
               </div>
-            </div>
 
+              <button
+                type="button"
+                onClick={onBackToSignIn}
+                className="w-full min-h-[46px] py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Back to Sign In
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="forgot-email"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Registered Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="forgot-email"
+                    type="email"
+                    autoComplete="email"
+                    placeholder="name@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                    className="w-full min-h-[44px] bg-white border border-slate-300 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                  />
+                </div>
+              </div>
+
+              {errorMsg && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                  {errorMsg}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full min-h-[46px] py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                {submitting ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+              </button>
+            </form>
+          )}
+
+          <div className="pt-2 border-t border-slate-100 flex justify-center">
             <button
               type="button"
               onClick={onBackToSignIn}
-              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold transition-colors"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
             >
-              Back to Sign In
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to Sign In</span>
             </button>
           </div>
-        ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="forgot-email"
-                className="block text-xs font-medium text-slate-300"
-              >
-                Registered Email Address
-              </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="forgot-email"
-                  type="email"
-                  autoComplete="email"
-                  placeholder="name@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl pl-9 pr-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-blue-500"
-                />
-              </div>
-            </div>
-
-            {errorMsg && (
-              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
-                {errorMsg}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-colors"
-            >
-              {submitting ? 'Sending Reset Link...' : 'Send Password Reset Link'}
-            </button>
-          </form>
-        )}
-
-        <div className="pt-2 border-t border-slate-800/80 flex justify-center">
-          <button
-            type="button"
-            onClick={onBackToSignIn}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to Sign In</span>
-          </button>
         </div>
       </div>
     </div>

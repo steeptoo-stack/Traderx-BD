@@ -65,10 +65,11 @@ export default function App() {
   );
   const [candlesByKey, setCandlesByKey] = useState<Record<string, CandleSeriesState>>({});
   const [userSession, setUserSession] = useState<UserSessionData | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getUserToken()));
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
 
+  const isAuthenticated = Boolean(userSession);
   const latestSelectionRef = useRef({ symbol: selectedSymbol, timeframe: selectedTimeframe });
   latestSelectionRef.current = { symbol: selectedSymbol, timeframe: selectedTimeframe };
 
@@ -138,8 +139,8 @@ export default function App() {
     setUserSession(null);
     setNotifications([]);
     setSupportTickets([]);
-    setAuthModalOpen(true);
-  }, []);
+    navigateTab('HOME');
+  }, [navigateTab]);
 
   const fetchCandlesForSymbol = useCallback(async (sym: string, tf: CandleTimeframe) => {
     const key = `${sym}:${tf}`;
@@ -195,28 +196,32 @@ export default function App() {
     }
   }, []);
 
-  // Initial load + auto-connect demo session (`trader123`) so terminal is immediately interactive
+  // Initial load: fetch public config and restore existing session token if present (no auto-demo bypass)
   useEffect(() => {
+    let active = true;
     (async () => {
       await fetchPublicConfig();
-      try {
-        const res = await api.user.demoSession();
-        setUserToken(res.token);
+      if (getUserToken()) {
         await fetchUserSession();
-      } catch {
-        // user can sign in manually
+      }
+      if (active) {
+        setCheckingAuth(false);
       }
     })();
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [fetchPublicConfig, fetchUserSession]);
 
   useEffect(() => {
-    if (selectedSymbol) {
+    if (isAuthenticated && selectedSymbol) {
       fetchCandlesForSymbol(selectedSymbol, selectedTimeframe);
     }
-  }, [selectedSymbol, selectedTimeframe, fetchCandlesForSymbol]);
+  }, [isAuthenticated, selectedSymbol, selectedTimeframe, fetchCandlesForSymbol]);
 
   // Real-time WebSocket stream with automatic HTTP polling fallback if WS is unavailable
   useEffect(() => {
+    if (!isAuthenticated) return;
     let wsOpen = false;
     let disposed = false;
     const ws = new WebSocket(getWebSocketUrl());
@@ -330,25 +335,93 @@ export default function App() {
       clearInterval(fallbackPollId);
       ws.close();
     };
-  }, [fetchUserSession, fetchCandlesForSymbol]);
+  }, [isAuthenticated, fetchUserSession, fetchCandlesForSymbol]);
 
   const unreadNotifs = notifications.filter((n) => !n.is_read).length;
 
+  // Standalone white-surface recovery pages
+  if (activeTab === 'FORGOT_PASSWORD') {
+    return <ForgotPasswordPage onBackToSignIn={() => navigateTab('HOME')} />;
+  }
+
+  if (activeTab === 'RESET_PASSWORD') {
+    return (
+      <ResetPasswordPage
+        onBackToSignIn={() => navigateTab('HOME')}
+        onRequestNewLink={() => navigateTab('FORGOT_PASSWORD')}
+      />
+    );
+  }
+
+  // Standalone Admin Portal (/admin)
+  if (activeTab === 'ADMIN') {
+    return (
+      <div className="min-h-screen bg-[#0A0E17] text-slate-100 flex flex-col">
+        <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0D1320]/95 backdrop-blur-md">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-12 sm:h-14 flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => navigateTab('HOME')}
+              className="text-base sm:text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              TRADERX BD
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab('HOME')}
+              className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+            >
+              Back to Platform
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 pb-10">
+          <AdminPortal onPublicConfigChanged={fetchPublicConfig} />
+        </main>
+      </div>
+    );
+  }
+
+  // Unauthenticated entry: always render clean white Login / Registration page immediately
+  if (!userSession) {
+    if (checkingAuth) {
+      return (
+        <div className="min-h-screen w-full bg-[#FFFFFF] text-slate-900 flex items-center justify-center">
+          <div className="text-center space-y-2">
+            <div className="w-8 h-8 rounded-full border-2 border-blue-600 border-t-transparent animate-spin mx-auto" />
+            <p className="text-xs font-medium text-slate-500">Loading TRADERX BD...</p>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <UserAuthModal
+        open={true}
+        onClose={() => {}}
+        onAuthenticated={async () => {
+          await Promise.all([fetchPublicConfig(), fetchUserSession()]);
+          navigateTab('HOME');
+        }}
+        onForgotPassword={() => navigateTab('FORGOT_PASSWORD')}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#0A0E17] text-slate-100 flex flex-col">
-      {/* Compact 3-Zone Top Header Bar */}
+      {/* Compact 3-Zone Top Header Bar (48px mobile / 56px desktop) */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0D1320]/95 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-12 sm:h-14 flex items-center justify-between gap-3">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
             onClick={() => navigateTab('HOME')}
-            className="text-base sm:text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-sm sm:text-lg font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
           >
             TRADERX BD
           </button>
 
-          {/* Zone 2: Desktop Quick Links (mobile navigates via fixed bottom bar) */}
+          {/* Zone 2: Desktop Quick Links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {(
               [
@@ -363,7 +436,7 @@ export default function App() {
                 key={nav.key}
                 type="button"
                 onClick={() => navigateTab(nav.key)}
-                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === nav.key
                     ? 'border-blue-500 text-slate-100'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -374,37 +447,21 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
+          {/* Zone 3: Primary Action */}
           <div className="shrink-0">
-            {userSession ? (
-              <button
-                type="button"
-                onClick={() => navigateTab('DEPOSIT')}
-                className="px-4 py-2 min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                Deposit
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setAuthModalOpen(true)}
-                className="px-4 py-2 min-h-[38px] rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                Sign In
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => navigateTab('DEPOSIT')}
+              className="px-3.5 py-1.5 sm:px-4 sm:py-2 min-h-[34px] sm:min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Deposit
+            </button>
           </div>
         </div>
       </header>
 
       {/* Main Content Container */}
-      <main
-        className={`flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 space-y-4 ${
-          activeTab !== 'ADMIN' && activeTab !== 'FORGOT_PASSWORD' && activeTab !== 'RESET_PASSWORD'
-            ? 'pb-24'
-            : 'pb-8'
-        }`}
-      >
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2.5 sm:px-6 py-2.5 sm:py-4 space-y-3 pb-20 sm:pb-24">
         {activeTab === 'HOME' && config && (
           <TradingTerminal
             assets={config.assets}
@@ -413,7 +470,7 @@ export default function App() {
             compliance={config.compliance}
             userSession={userSession}
             serverTimeOffsetSec={serverTimeOffsetSec}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}
             candlesByKey={candlesByKey}
             selectedSymbol={selectedSymbol}
@@ -430,7 +487,7 @@ export default function App() {
             limits={config.limits}
             compliance={config.compliance}
             userSession={userSession}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}
             onNavigateHome={() => navigateTab('HOME')}
           />
@@ -442,7 +499,7 @@ export default function App() {
             paymentMethods={config.paymentMethods}
             limits={config.limits}
             compliance={config.compliance}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}
             onNavigateProfile={() => navigateTab('PROFILE')}
           />
@@ -452,7 +509,7 @@ export default function App() {
           <ProfilePage
             userSession={userSession}
             compliance={config.compliance}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={handleLogout}
             onRefreshUser={fetchUserSession}
             onLogout={handleLogout}
             onNavigateDeposit={() => navigateTab('DEPOSIT')}
@@ -462,17 +519,11 @@ export default function App() {
         )}
 
         {activeTab === 'SUPPORT' && (
-          <SupportPage
-            userSession={userSession}
-            onRequireAuth={() => setAuthModalOpen(true)}
-          />
+          <SupportPage userSession={userSession} onRequireAuth={handleLogout} />
         )}
 
         {activeTab === 'REWARDS' && (
-          <RewardsPage
-            userSession={userSession}
-            onRequireAuth={() => setAuthModalOpen(true)}
-          />
+          <RewardsPage userSession={userSession} onRequireAuth={handleLogout} />
         )}
 
         {activeTab === 'MESSAGES' && (
@@ -490,81 +541,47 @@ export default function App() {
             onNavigateSupport={() => navigateTab('SUPPORT')}
           />
         )}
-
-        {activeTab === 'ADMIN' && (
-          <AdminPortal onPublicConfigChanged={fetchPublicConfig} />
-        )}
-
-        {activeTab === 'FORGOT_PASSWORD' && (
-          <ForgotPasswordPage
-            onBackToSignIn={() => {
-              navigateTab('HOME');
-              setAuthModalOpen(true);
-            }}
-          />
-        )}
-
-        {activeTab === 'RESET_PASSWORD' && (
-          <ResetPasswordPage
-            onBackToSignIn={() => {
-              navigateTab('HOME');
-              setAuthModalOpen(true);
-            }}
-            onRequestNewLink={() => navigateTab('FORGOT_PASSWORD')}
-          />
-        )}
       </main>
 
       {/* Fixed 5-Item Bottom Navigation Bar */}
-      {activeTab !== 'ADMIN' &&
-        activeTab !== 'FORGOT_PASSWORD' &&
-        activeTab !== 'RESET_PASSWORD' && (
-          <nav
-            aria-label="Primary bottom navigation"
-            className="fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-800/80"
-          >
-            <div className="max-w-3xl mx-auto h-full grid grid-cols-5">
-              {(
-                [
-                  { key: 'HOME', label: 'Home', icon: Home },
-                  { key: 'SUPPORT', label: 'Help', icon: HelpCircle },
-                  { key: 'PROFILE', label: 'Profile', icon: User },
-                  { key: 'REWARDS', label: 'Rewards', icon: Award },
-                  {
-                    key: 'MESSAGES',
-                    label: unreadNotifs > 0 ? `Messages (${unreadNotifs})` : 'Messages',
-                    icon: MessageSquare,
-                  },
-                ] as const
-              ).map((item) => {
-                const Icon = item.icon;
-                const isActive = activeTab === item.key;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => navigateTab(item.key)}
-                    className={`flex flex-col items-center justify-center gap-1 min-h-[48px] px-1 transition-colors ${
-                      isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className="w-5 h-5" />
-                    <span className="text-[11px] font-medium truncate max-w-full">
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </nav>
-        )}
-
-      <UserAuthModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onAuthenticated={fetchUserSession}
-        onForgotPassword={() => navigateTab('FORGOT_PASSWORD')}
-      />
+      <nav
+        aria-label="Primary bottom navigation"
+        className="fixed bottom-0 left-0 right-0 z-40 h-14 sm:h-16 bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-800/80"
+      >
+        <div className="max-w-3xl mx-auto h-full grid grid-cols-5">
+          {(
+            [
+              { key: 'HOME', label: 'Home', icon: Home },
+              { key: 'SUPPORT', label: 'Help', icon: HelpCircle },
+              { key: 'PROFILE', label: 'Profile', icon: User },
+              { key: 'REWARDS', label: 'Rewards', icon: Award },
+              {
+                key: 'MESSAGES',
+                label: unreadNotifs > 0 ? `Messages (${unreadNotifs})` : 'Messages',
+                icon: MessageSquare,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => navigateTab(item.key)}
+                className={`flex flex-col items-center justify-center gap-0.5 sm:gap-1 min-h-[44px] px-1 transition-colors cursor-pointer ${
+                  isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
+                <span className="text-[10px] sm:text-[11px] font-medium truncate max-w-full">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 }

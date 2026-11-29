@@ -32,8 +32,6 @@ function formatCandleCountdown(remainingSec: number, intervalSec: number): strin
 
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   symbol,
-  assetName,
-  payoutRate,
   timeframe = '5s',
   onSelectTimeframe,
   candles = [],
@@ -54,7 +52,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
-  const [visibleCount, setVisibleCount] = useState<number>(55);
+  const [visibleCount, setVisibleCount] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 26 : 42
+  );
   const [panOffset, setPanOffset] = useState<number>(0);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [nowSec, setNowSec] = useState<number>(
@@ -62,6 +62,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   );
 
   const intervalSec = TIMEFRAME_SECONDS_MAP[timeframe] || 5;
+
+  // Keep latest candles centered/anchored whenever asset or timeframe changes
+  useEffect(() => {
+    setPanOffset(0);
+    setHoverIndex(null);
+  }, [symbol, timeframe]);
 
   // Live synced 1-second timer for candle close countdown
   useEffect(() => {
@@ -76,7 +82,6 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const candleRemainingSec = Math.max(0, candleNextClose - nowSec);
   const countdownText = formatCandleCountdown(candleRemainingSec, intervalSec);
 
-  // Preserve zoom and clamp pan offset cleanly whenever candle count changes across timeframes
   const maxPan = Math.max(0, safeCandles.length - Math.min(visibleCount, Math.max(1, safeCandles.length)));
   const clampedPan = Math.min(panOffset, maxPan);
 
@@ -120,6 +125,31 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     return () => observer.disconnect();
   }, []);
 
+  // Compute balanced horizontal candle placement so latest candle stays clearly visible inside chart area
+  const getPlotGeometry = useCallback(
+    (width: number) => {
+      const padRight = width < 460 ? 64 : 78;
+      const padLeft = 8;
+      const plotW = Math.max(100, width - padLeft - padRight);
+      const rightBufferSlots = clampedPan === 0 ? Math.max(3, Math.round(visibleCount * 0.2)) : 0;
+
+      if (slice.length === 0) {
+        return { padLeft, padRight, plotW, step: plotW / visibleCount, xStartOffset: 0 };
+      }
+
+      const targetSlots = Math.max(slice.length + rightBufferSlots, Math.min(visibleCount, 18));
+      const step = plotW / targetSlots;
+
+      // When fewer candles exist than targetSlots, center them cleanly in the chart area
+      const occupiedWidth = (slice.length + rightBufferSlots) * step;
+      const xStartOffset =
+        occupiedWidth < plotW * 0.9 ? Math.max(0, (plotW - occupiedWidth) * 0.5) : 0;
+
+      return { padLeft, padRight, plotW, step, xStartOffset };
+    },
+    [clampedPan, slice.length, visibleCount]
+  );
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -139,12 +169,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const padRight = width < 460 ? 68 : 82;
-    const padTop = 18;
-    const padBottom = 28;
-    const padLeft = 10;
-    const plotW = Math.max(100, width - padLeft - padRight);
-    const plotH = Math.max(100, height - padTop - padBottom);
+    const { padLeft, padRight, plotW, step, xStartOffset } = getPlotGeometry(width);
+    const padTop = 14;
+    const padBottom = 24;
+    const plotH = Math.max(90, height - padTop - padBottom);
 
     if (slice.length === 0) {
       return;
@@ -172,13 +200,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const priceForY = (y: number) => maxP - ((y - padTop) / plotH) * range;
 
     // Horizontal grid lines + right price axis
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
     ctx.lineWidth = 1;
     ctx.font = width < 460 ? '10px "JetBrains Mono", monospace' : '11px "JetBrains Mono", monospace';
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'left';
 
-    const gridSteps = 5;
+    const gridSteps = 4;
     for (let i = 0; i <= gridSteps; i++) {
       const y = padTop + (i / gridSteps) * plotH;
       ctx.beginPath();
@@ -187,17 +215,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       ctx.stroke();
 
       const pVal = priceForY(y);
-      ctx.fillText(formatPrice(pVal), padLeft + plotW + 6, y + 4);
+      ctx.fillText(formatPrice(pVal), padLeft + plotW + 6, y + 3.5);
     }
 
-    // Preserve natural candle width when only a few higher-timeframe candles exist
-    const slotCount = Math.max(slice.length, Math.min(visibleCount, 24));
-    const step = plotW / slotCount;
-    const xStartOffset = slotCount > slice.length ? (slotCount - slice.length) * step * 0.5 : 0;
-    const candleW = Math.max(3, Math.min(18, step * 0.68));
+    const candleW = Math.max(4, Math.min(18, step * 0.66));
 
-    // Vertical time ticks
-    const tickCount = width < 480 ? 4 : 6;
+    // Vertical time ticks along bottom
+    const tickCount = width < 480 ? 3 : 5;
     const timeStep = Math.max(1, Math.floor(slice.length / tickCount));
     ctx.fillStyle = '#64748b';
     ctx.textAlign = 'center';
@@ -221,10 +245,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               second: '2-digit',
               hour12: false,
             });
-      ctx.fillText(label, x, height - 8);
+      ctx.fillText(label, x, height - 6);
     }
 
-    // Draw candles
+    // Draw candles (emerald green up, crimson red down)
     for (let i = 0; i < slice.length; i++) {
       const c = slice[i];
       const cx = padLeft + xStartOffset + i * step + step / 2;
@@ -237,7 +261,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       const yClose = yForPrice(c.close);
 
       ctx.strokeStyle = color;
-      ctx.lineWidth = 1.35;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(cx, yHigh);
       ctx.lineTo(cx, yLow);
@@ -267,42 +291,42 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       ctx.fillStyle = lineCol;
       ctx.fillRect(padLeft + plotW + 2, yEntry - 9, padRight - 4, 18);
       ctx.fillStyle = '#070b12';
-      ctx.font = 'bold 10px "JetBrains Mono", monospace';
+      ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'left';
       ctx.fillText(
         `${pos.direction === 'UP' ? 'BUY' : 'SELL'} ${formatPrice(pos.entry_price)}`,
-        padLeft + plotW + 5,
+        padLeft + plotW + 4,
         yEntry + 3
       );
     }
 
-    // Live market price line + Candle countdown badge on price axis
+    // Horizontal current-price line + active candle dot + right axis price tag
     if (latestCandle) {
       const yNow = yForPrice(latestCandle.close);
       ctx.save();
-      ctx.setLineDash([2, 3]);
+      ctx.setLineDash([3, 3]);
       ctx.strokeStyle = '#3b82f6';
-      ctx.lineWidth = 1.1;
+      ctx.lineWidth = 1.25;
       ctx.beginPath();
       ctx.moveTo(padLeft, yNow);
       ctx.lineTo(padLeft + plotW, yNow);
       ctx.stroke();
       ctx.restore();
 
-      ctx.fillStyle = '#2563eb';
-      ctx.fillRect(padLeft + plotW + 2, yNow - 11, padRight - 4, 22);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '600 11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(formatPrice(latestCandle.close), padLeft + plotW + 6, yNow + 4);
+      if (clampedPan === 0 && slice.length > 0) {
+        const lastCx = padLeft + xStartOffset + (slice.length - 1) * step + step / 2;
+        ctx.fillStyle = '#3b82f6';
+        ctx.beginPath();
+        ctx.arc(lastCx, yNow, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
-      // Show live candle countdown directly beneath price tag
-      const timerY = Math.min(padTop + plotH - 6, yNow + 24);
-      ctx.fillStyle = '#1e293b';
-      ctx.fillRect(padLeft + plotW + 2, timerY - 9, padRight - 4, 16);
-      ctx.fillStyle = '#93c5fd';
-      ctx.font = '600 10px "JetBrains Mono", monospace';
-      ctx.fillText(countdownText, padLeft + plotW + 6, timerY + 3);
+      ctx.fillStyle = '#2563eb';
+      ctx.fillRect(padLeft + plotW + 2, yNow - 10, padRight - 4, 20);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '600 10.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(formatPrice(latestCandle.close), padLeft + plotW + 5, yNow + 3.5);
     }
 
     // Crosshair
@@ -329,7 +353,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     visibleCount,
     containerSize,
     intervalSec,
-    countdownText,
+    clampedPan,
+    getPlotGeometry,
   ]);
 
   const updatePointer = useCallback(
@@ -338,12 +363,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       const y = clientY - rect.top;
       setMousePos({ x, y });
 
-      const padRight = rect.width < 460 ? 68 : 82;
-      const plotW = Math.max(100, rect.width - 10 - padRight);
-      const slotCount = Math.max(slice.length, Math.min(visibleCount, 24));
-      const step = plotW / slotCount;
-      const xStartOffset = slotCount > slice.length ? (slotCount - slice.length) * step * 0.5 : 0;
-      const relX = x - 10 - xStartOffset;
+      const { padLeft, step, xStartOffset } = getPlotGeometry(rect.width);
+      const relX = x - padLeft - xStartOffset;
       const usedW = slice.length * step;
       if (relX >= 0 && relX <= usedW && slice.length > 0) {
         const idx = Math.min(slice.length - 1, Math.max(0, Math.floor(relX / step)));
@@ -352,38 +373,28 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         setHoverIndex(null);
       }
     },
-    [slice.length, visibleCount]
+    [getPlotGeometry, slice.length]
   );
 
   const handleZoomStep = (delta: number) => {
-    setVisibleCount((prev) => Math.min(160, Math.max(20, prev + delta)));
+    setVisibleCount((prev) => Math.min(120, Math.max(14, prev + delta)));
   };
 
   return (
     <div className="flex flex-col h-full bg-[#0D1320] border border-slate-800/80 rounded-2xl overflow-hidden">
-      {/* Row 1: Chart Header (Symbol | Selected Timeframe | Live Quote | Candle Countdown | OHLC | Zoom) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 sm:px-4 py-2.5 border-b border-slate-800/80 bg-[#111827]/85">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <div className="flex items-center gap-2">
-            <span className="font-display font-bold text-sm sm:text-base text-slate-100">
-              {symbol}
-            </span>
-            <span className="text-slate-600" aria-hidden="true">|</span>
-            <span className="font-mono font-bold text-xs sm:text-sm text-blue-400">
-              {timeframe}
-            </span>
-            {assetName && (
-              <span className="hidden xl:inline text-xs text-slate-400">· {assetName}</span>
-            )}
-            {typeof payoutRate === 'number' && (
-              <span className="text-xs font-mono font-semibold text-emerald-400">
-                +{Math.round(payoutRate * 100)}%
-              </span>
-            )}
-          </div>
+      {/* Compact Chart Header */}
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-[#111827]/90">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-display font-bold text-xs sm:text-sm text-slate-100 whitespace-nowrap">
+            {symbol}
+          </span>
+          <span className="text-slate-600 text-xs" aria-hidden="true">|</span>
+          <span className="font-mono font-bold text-xs text-blue-400 whitespace-nowrap">
+            {timeframe}
+          </span>
           {livePrice > 0 && (
             <span
-              className={`font-mono text-sm sm:text-base font-bold tabular-nums ${
+              className={`font-mono text-xs sm:text-sm font-bold tabular-nums whitespace-nowrap ${
                 priceUp ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
@@ -392,16 +403,16 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           )}
           <span
             title="Time remaining in current candle"
-            className="inline-flex items-center gap-1 text-xs font-mono tabular-nums text-blue-300"
+            className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap"
           >
-            <Clock className="w-3 h-3" />
-            <span>Candle {countdownText}</span>
+            <Clock className="w-3 h-3 text-blue-400 shrink-0" />
+            <span>{countdownText}</span>
           </span>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center gap-1.5 shrink-0">
           {activeCandle && (
-            <div className="hidden lg:flex items-center gap-2.5 text-xs font-mono tabular-nums text-slate-400">
+            <div className="hidden lg:flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400 mr-1">
               <span>O {formatPrice(activeCandle.open)}</span>
               <span>H {formatPrice(activeCandle.high)}</span>
               <span>L {formatPrice(activeCandle.low)}</span>
@@ -411,61 +422,42 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             </div>
           )}
 
-          <div className="flex items-center gap-1">
-            {clampedPan > 0 && (
-              <button
-                type="button"
-                onClick={() => setPanOffset(0)}
-                title="Jump to latest live candle"
-                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono rounded-md bg-blue-600/20 text-blue-300 hover:bg-blue-600/30"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Live</span>
-              </button>
-            )}
+          {clampedPan > 0 && (
             <button
               type="button"
-              aria-label="Zoom in"
-              onClick={() => handleZoomStep(-15)}
-              className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
+              onClick={() => setPanOffset(0)}
+              title="Jump to latest live candle"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono rounded-md bg-blue-600/20 text-blue-300 hover:bg-blue-600/30 whitespace-nowrap"
             >
-              <ZoomIn className="w-3.5 h-3.5" />
+              <RotateCcw className="w-3 h-3" />
+              <span>Live</span>
             </button>
-            <button
-              type="button"
-              aria-label="Zoom out"
-              onClick={() => handleZoomStep(15)}
-              className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            {[35, 55, 90].map((cnt) => (
-              <button
-                key={cnt}
-                type="button"
-                onClick={() => setVisibleCount(cnt)}
-                className={`px-2 py-1 text-[11px] font-mono rounded-md transition-colors ${
-                  visibleCount === cnt
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {cnt}c
-              </button>
-            ))}
-          </div>
+          )}
+          <button
+            type="button"
+            aria-label="Zoom in"
+            onClick={() => handleZoomStep(-8)}
+            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Zoom out"
+            onClick={() => handleZoomStep(8)}
+            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
-      {/* Row 2: Always-Visible Horizontally Scrollable Candle Timeframe Selector */}
+      {/* Horizontally Scrollable Candle Timeframe Selector */}
       <div
         role="toolbar"
         aria-label="Candle timeframe selector"
-        className="flex items-center gap-1.5 px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-[#0A0E17]/90 overflow-x-auto"
+        className="flex items-center gap-1 px-2.5 sm:px-3.5 py-1.5 border-b border-slate-800/80 bg-[#0A0E17]/90 overflow-x-auto"
       >
-        <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap pr-1 shrink-0">
-          Candle:
-        </span>
         {CANDLE_TIMEFRAME_OPTIONS.map((opt) => {
           const isActive = timeframe === opt.value;
           return (
@@ -475,7 +467,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               aria-pressed={isActive}
               title={opt.fullLabel}
               onClick={() => onSelectTimeframe(opt.value)}
-              className={`min-h-[36px] min-w-[42px] px-2.5 py-1.5 rounded-lg border text-xs font-mono font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              className={`min-h-[30px] min-w-[38px] px-2 py-1 rounded-md border text-[11px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 isActive
                   ? 'bg-blue-600 border-blue-500 text-white'
                   : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-100 hover:border-slate-700'
@@ -487,20 +479,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         })}
       </div>
 
-      {/* Mobile Compact OHLC Line (so open/high/low/close updates are readable on small screens too) */}
-      {activeCandle && (
-        <div className="flex lg:hidden items-center justify-between px-3.5 py-1.5 border-b border-slate-800/60 bg-[#0D1320] text-[11px] font-mono tabular-nums text-slate-400">
-          <span>O {formatPrice(activeCandle.open)}</span>
-          <span>H {formatPrice(activeCandle.high)}</span>
-          <span>L {formatPrice(activeCandle.low)}</span>
-          <span className={activeCandle.close >= activeCandle.open ? 'text-emerald-400' : 'text-rose-400'}>
-            C {formatPrice(activeCandle.close)}
-          </span>
-        </div>
-      )}
-
-      {/* Responsive Canvas Viewport */}
-      <div ref={containerRef} className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-[480px] w-full">
+      {/* Main Responsive Candlestick Canvas */}
+      <div
+        ref={containerRef}
+        className="relative w-full h-[34vh] min-h-[235px] max-h-[340px] sm:h-auto sm:min-h-[360px] sm:max-h-none lg:flex-1 lg:min-h-[470px]"
+      >
         {loading && safeCandles.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
             Loading {symbol} ({timeframe}) candles...
@@ -519,8 +502,19 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         )}
 
         {!loading && safeCandles.length > 0 && !hasSufficientHistory && (
-          <div className="absolute top-2.5 left-3 z-10 max-w-[82%] px-3 py-1.5 rounded-lg bg-[#111827]/90 border border-slate-700/80 text-[11px] text-amber-200 pointer-events-none">
-            Prior historical candles for {timeframe} are unavailable — showing live aggregated interval ({safeCandles.length} candle recorded).
+          <div className="absolute top-2 left-2.5 z-10 max-w-[82%] px-2.5 py-1 rounded-lg bg-[#111827]/90 border border-slate-700/80 text-[10.5px] text-amber-200 pointer-events-none">
+            Showing live aggregated {timeframe} interval ({safeCandles.length} candle recorded).
+          </div>
+        )}
+
+        {hoverIndex !== null && activeCandle && (
+          <div className="lg:hidden absolute top-2 left-2.5 z-10 px-2 py-1 rounded bg-[#0A0E17]/85 border border-slate-800 text-[10px] font-mono tabular-nums text-slate-300 flex items-center gap-2 pointer-events-none">
+            <span>O {formatPrice(activeCandle.open)}</span>
+            <span>H {formatPrice(activeCandle.high)}</span>
+            <span>L {formatPrice(activeCandle.low)}</span>
+            <span className={activeCandle.close >= activeCandle.open ? 'text-emerald-400' : 'text-rose-400'}>
+              C {formatPrice(activeCandle.close)}
+            </span>
           </div>
         )}
 
@@ -537,7 +531,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             const rect = e.currentTarget.getBoundingClientRect();
             if (dragStateRef.current.active && safeCandles.length > visibleCount) {
               const dx = e.clientX - dragStateRef.current.startX;
-              const pxPerCandle = Math.max(4, (rect.width - 92) / visibleCount);
+              const pxPerCandle = Math.max(4, (rect.width - 86) / visibleCount);
               const shift = Math.round(dx / pxPerCandle);
               const nextPan = Math.min(maxPan, Math.max(0, dragStateRef.current.startPan + shift));
               setPanOffset(nextPan);
@@ -554,7 +548,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           }}
           onWheel={(e) => {
             if (Math.abs(e.deltaY) > 2) {
-              handleZoomStep(e.deltaY > 0 ? 5 : -5);
+              handleZoomStep(e.deltaY > 0 ? 4 : -4);
             }
           }}
           onTouchStart={(e) => {
@@ -574,7 +568,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               const rect = e.currentTarget.getBoundingClientRect();
               if (dragStateRef.current.active && safeCandles.length > visibleCount) {
                 const dx = touch.clientX - dragStateRef.current.startX;
-                const pxPerCandle = Math.max(4, (rect.width - 78) / visibleCount);
+                const pxPerCandle = Math.max(4, (rect.width - 74) / visibleCount);
                 const shift = Math.round(dx / pxPerCandle);
                 const nextPan = Math.min(maxPan, Math.max(0, dragStateRef.current.startPan + shift));
                 setPanOffset(nextPan);
