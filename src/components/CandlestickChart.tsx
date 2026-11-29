@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Clock, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { ChevronDown, RotateCcw } from 'lucide-react';
 import type { Candle, CandleTimeframe, TradePosition } from '../types';
-import { CANDLE_TIMEFRAME_OPTIONS, TIMEFRAME_SECONDS_MAP } from '../timeframes';
+import { CHART_TIMEFRAME_OPTIONS, TIMEFRAME_SECONDS_MAP } from '../timeframes';
 import { formatPrice } from '../api';
 
 interface CandlestickChartProps {
@@ -32,7 +32,7 @@ function formatCandleCountdown(remainingSec: number, intervalSec: number): strin
 
 export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   symbol,
-  timeframe = '5s',
+  timeframe = '1m',
   onSelectTimeframe,
   candles = [],
   hasSufficientHistory = true,
@@ -44,6 +44,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const safeOpenPositions = Array.isArray(openPositions) ? openPositions : [];
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{ active: boolean; startX: number; startPan: number }>({
     active: false,
     startX: 0,
@@ -52,8 +53,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
+  const [tfMenuOpen, setTfMenuOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState<number>(() =>
-    typeof window !== 'undefined' && window.innerWidth < 640 ? 26 : 42
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 24 : 40
   );
   const [panOffset, setPanOffset] = useState<number>(0);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -61,13 +63,31 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     Math.floor(Date.now() / 1000) + serverTimeOffsetSec
   );
 
-  const intervalSec = TIMEFRAME_SECONDS_MAP[timeframe] || 5;
+  const intervalSec = TIMEFRAME_SECONDS_MAP[timeframe] || 60;
+  const selectedTfOption =
+    CHART_TIMEFRAME_OPTIONS.find((o) => o.value === timeframe) || CHART_TIMEFRAME_OPTIONS[3];
 
   // Keep latest candles centered/anchored whenever asset or timeframe changes
   useEffect(() => {
     setPanOffset(0);
     setHoverIndex(null);
   }, [symbol, timeframe]);
+
+  // Close timeframe dropdown on outside tap/click
+  useEffect(() => {
+    if (!tfMenuOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setTfMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [tfMenuOpen]);
 
   // Live synced 1-second timer for candle close countdown
   useEffect(() => {
@@ -128,10 +148,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   // Compute balanced horizontal candle placement so latest candle stays clearly visible inside chart area
   const getPlotGeometry = useCallback(
     (width: number) => {
-      const padRight = width < 460 ? 64 : 78;
+      const padRight = width < 460 ? 60 : 74;
       const padLeft = 8;
       const plotW = Math.max(100, width - padLeft - padRight);
-      const rightBufferSlots = clampedPan === 0 ? Math.max(3, Math.round(visibleCount * 0.2)) : 0;
+      const rightBufferSlots = clampedPan === 0 ? Math.max(4, Math.round(visibleCount * 0.22)) : 0;
 
       if (slice.length === 0) {
         return { padLeft, padRight, plotW, step: plotW / visibleCount, xStartOffset: 0 };
@@ -140,7 +160,6 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       const targetSlots = Math.max(slice.length + rightBufferSlots, Math.min(visibleCount, 18));
       const step = plotW / targetSlots;
 
-      // When fewer candles exist than targetSlots, center them cleanly in the chart area
       const occupiedWidth = (slice.length + rightBufferSlots) * step;
       const xStartOffset =
         occupiedWidth < plotW * 0.9 ? Math.max(0, (plotW - occupiedWidth) * 0.5) : 0;
@@ -170,8 +189,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     ctx.clearRect(0, 0, width, height);
 
     const { padLeft, padRight, plotW, step, xStartOffset } = getPlotGeometry(width);
-    const padTop = 14;
-    const padBottom = 24;
+    const padTop = 12;
+    const padBottom = 22;
     const plotH = Math.max(90, height - padTop - padBottom);
 
     if (slice.length === 0) {
@@ -245,7 +264,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               second: '2-digit',
               hour12: false,
             });
-      ctx.fillText(label, x, height - 6);
+      ctx.fillText(label, x, height - 5);
     }
 
     // Draw candles (emerald green up, crimson red down)
@@ -377,112 +396,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   );
 
   const handleZoomStep = (delta: number) => {
-    setVisibleCount((prev) => Math.min(120, Math.max(14, prev + delta)));
+    setVisibleCount((prev) => Math.min(100, Math.max(12, prev + delta)));
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#0D1320] border border-slate-800/80 rounded-2xl overflow-hidden">
-      {/* Compact Chart Header */}
-      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-[#111827]/90">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-display font-bold text-xs sm:text-sm text-slate-100 whitespace-nowrap">
-            {symbol}
-          </span>
-          <span className="text-slate-600 text-xs" aria-hidden="true">|</span>
-          <span className="font-mono font-bold text-xs text-blue-400 whitespace-nowrap">
-            {timeframe}
-          </span>
-          {livePrice > 0 && (
-            <span
-              className={`font-mono text-xs sm:text-sm font-bold tabular-nums whitespace-nowrap ${
-                priceUp ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {formatPrice(livePrice)}
-            </span>
-          )}
-          <span
-            title="Time remaining in current candle"
-            className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap"
-          >
-            <Clock className="w-3 h-3 text-blue-400 shrink-0" />
-            <span>{countdownText}</span>
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {activeCandle && (
-            <div className="hidden lg:flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400 mr-1">
-              <span>O {formatPrice(activeCandle.open)}</span>
-              <span>H {formatPrice(activeCandle.high)}</span>
-              <span>L {formatPrice(activeCandle.low)}</span>
-              <span className={activeCandle.close >= activeCandle.open ? 'text-emerald-400' : 'text-rose-400'}>
-                C {formatPrice(activeCandle.close)}
-              </span>
-            </div>
-          )}
-
-          {clampedPan > 0 && (
-            <button
-              type="button"
-              onClick={() => setPanOffset(0)}
-              title="Jump to latest live candle"
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono rounded-md bg-blue-600/20 text-blue-300 hover:bg-blue-600/30 whitespace-nowrap"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Live</span>
-            </button>
-          )}
-          <button
-            type="button"
-            aria-label="Zoom in"
-            onClick={() => handleZoomStep(-8)}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Zoom out"
-            onClick={() => handleZoomStep(8)}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Horizontally Scrollable Candle Timeframe Selector */}
-      <div
-        role="toolbar"
-        aria-label="Candle timeframe selector"
-        className="flex items-center gap-1 px-2.5 sm:px-3.5 py-1.5 border-b border-slate-800/80 bg-[#0A0E17]/90 overflow-x-auto"
-      >
-        {CANDLE_TIMEFRAME_OPTIONS.map((opt) => {
-          const isActive = timeframe === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              aria-pressed={isActive}
-              title={opt.fullLabel}
-              onClick={() => onSelectTimeframe(opt.value)}
-              className={`min-h-[30px] min-w-[38px] px-2 py-1 rounded-md border text-[11px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                isActive
-                  ? 'bg-blue-600 border-blue-500 text-white'
-                  : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-100 hover:border-slate-700'
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Main Responsive Candlestick Canvas */}
+    <div className="flex flex-col h-full bg-[#0D1320] border border-slate-800/80 rounded-2xl">
+      {/* Large Centered Responsive Candlestick Canvas */}
       <div
         ref={containerRef}
-        className="relative w-full h-[34vh] min-h-[235px] max-h-[340px] sm:h-auto sm:min-h-[360px] sm:max-h-none lg:flex-1 lg:min-h-[470px]"
+        className="relative w-full h-[43vh] min-h-[285px] max-h-[420px] sm:h-auto sm:min-h-[400px] sm:max-h-none lg:flex-1 lg:min-h-[530px] overflow-hidden rounded-t-2xl"
       >
         {loading && safeCandles.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
@@ -502,13 +424,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         )}
 
         {!loading && safeCandles.length > 0 && !hasSufficientHistory && (
-          <div className="absolute top-2 left-2.5 z-10 max-w-[82%] px-2.5 py-1 rounded-lg bg-[#111827]/90 border border-slate-700/80 text-[10.5px] text-amber-200 pointer-events-none">
-            Showing live aggregated {timeframe} interval ({safeCandles.length} candle recorded).
+          <div className="absolute top-2 left-2.5 z-10 max-w-[80%] px-2 py-0.5 rounded-md bg-[#111827]/90 border border-slate-700/80 text-[10px] text-amber-200 pointer-events-none">
+            Aggregating {timeframe} interval ({safeCandles.length} candle).
           </div>
         )}
 
         {hoverIndex !== null && activeCandle && (
-          <div className="lg:hidden absolute top-2 left-2.5 z-10 px-2 py-1 rounded bg-[#0A0E17]/85 border border-slate-800 text-[10px] font-mono tabular-nums text-slate-300 flex items-center gap-2 pointer-events-none">
+          <div className="absolute top-2 left-2.5 z-10 px-2 py-1 rounded-md bg-[#0A0E17]/85 border border-slate-800 text-[10px] font-mono tabular-nums text-slate-300 flex items-center gap-2 pointer-events-none">
             <span>O {formatPrice(activeCandle.open)}</span>
             <span>H {formatPrice(activeCandle.high)}</span>
             <span>L {formatPrice(activeCandle.low)}</span>
@@ -516,6 +438,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               C {formatPrice(activeCandle.close)}
             </span>
           </div>
+        )}
+
+        {clampedPan > 0 && (
+          <button
+            type="button"
+            onClick={() => setPanOffset(0)}
+            title="Jump to latest live candle"
+            className="absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono rounded-md bg-blue-600/85 text-white hover:bg-blue-500 shadow cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Live</span>
+          </button>
         )}
 
         <canvas
@@ -531,7 +465,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             const rect = e.currentTarget.getBoundingClientRect();
             if (dragStateRef.current.active && safeCandles.length > visibleCount) {
               const dx = e.clientX - dragStateRef.current.startX;
-              const pxPerCandle = Math.max(4, (rect.width - 86) / visibleCount);
+              const pxPerCandle = Math.max(4, (rect.width - 80) / visibleCount);
               const shift = Math.round(dx / pxPerCandle);
               const nextPan = Math.min(maxPan, Math.max(0, dragStateRef.current.startPan + shift));
               setPanOffset(nextPan);
@@ -568,7 +502,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               const rect = e.currentTarget.getBoundingClientRect();
               if (dragStateRef.current.active && safeCandles.length > visibleCount) {
                 const dx = touch.clientX - dragStateRef.current.startX;
-                const pxPerCandle = Math.max(4, (rect.width - 74) / visibleCount);
+                const pxPerCandle = Math.max(4, (rect.width - 70) / visibleCount);
                 const shift = Math.round(dx / pxPerCandle);
                 const nextPan = Math.min(maxPan, Math.max(0, dragStateRef.current.startPan + shift));
                 setPanOffset(nextPan);
@@ -583,6 +517,85 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           }}
           className="block w-full h-full cursor-crosshair touch-pan-y"
         />
+      </div>
+
+      {/* Compact Market Indicator & Timeframe Dropdown Strip */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-t border-slate-800/80 bg-[#111827]/95 rounded-b-2xl">
+        {/* Simplified Market Indicator: 1 colored dot + symbol + essential live price */}
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            aria-hidden="true"
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              priceUp ? 'bg-emerald-400' : 'bg-rose-400'
+            }`}
+          />
+          <span className="font-display font-semibold text-xs text-slate-300 truncate">
+            {symbol}
+          </span>
+          {livePrice > 0 && (
+            <span
+              className={`font-mono text-xs sm:text-sm font-bold tabular-nums whitespace-nowrap ${
+                priceUp ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {formatPrice(livePrice)}
+            </span>
+          )}
+          <span className="text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap">
+            {countdownText}
+          </span>
+        </div>
+
+        {/* Compact Single Timeframe Dropdown Selector */}
+        <div ref={dropdownRef} className="relative shrink-0">
+          <button
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded={tfMenuOpen}
+            aria-label={`Candle timeframe ${selectedTfOption.fullLabel}`}
+            onClick={() => setTfMenuOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 min-h-[30px] px-2.5 py-1 rounded-lg bg-[#0A0E17] border border-slate-700/80 hover:border-blue-500/70 text-xs font-mono font-semibold text-slate-100 transition-colors cursor-pointer"
+          >
+            <span>{selectedTfOption.label}</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                tfMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {tfMenuOpen && (
+            <div
+              role="listbox"
+              aria-label="Candle timeframe options"
+              className="absolute bottom-full right-0 mb-1.5 w-36 bg-[#0D1320] border border-slate-700/90 rounded-xl shadow-2xl py-1 z-40"
+            >
+              {CHART_TIMEFRAME_OPTIONS.map((opt) => {
+                const isActive = opt.value === timeframe;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    onClick={() => {
+                      onSelectTimeframe(opt.value);
+                      setTfMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-blue-600/20 text-blue-300 font-semibold'
+                        : 'text-slate-300 hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <span>{opt.fullLabel}</span>
+                    <span className="font-mono text-[11px] opacity-75">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

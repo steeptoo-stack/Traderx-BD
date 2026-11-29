@@ -21,7 +21,16 @@ export interface TimeframeOption {
   seconds: number;
 }
 
-export const DEFAULT_CANDLE_TIMEFRAME: CandleTimeframe = '5s';
+export const DEFAULT_CANDLE_TIMEFRAME: CandleTimeframe = '1m';
+
+export const CHART_TIMEFRAME_OPTIONS: TimeframeOption[] = [
+  { value: '5s', label: '5s', fullLabel: '5 seconds', seconds: 5 },
+  { value: '15s', label: '15s', fullLabel: '15 seconds', seconds: 15 },
+  { value: '30s', label: '30s', fullLabel: '30 seconds', seconds: 30 },
+  { value: '1m', label: '1m', fullLabel: '1 minute', seconds: 60 },
+  { value: '2m', label: '2m', fullLabel: '2 minutes', seconds: 120 },
+  { value: '10m', label: '10m', fullLabel: '10 minutes', seconds: 600 },
+];
 
 export const CANDLE_TIMEFRAME_OPTIONS: TimeframeOption[] = [
   { value: '5s', label: '5s', fullLabel: '5 Seconds', seconds: 5 },

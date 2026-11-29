@@ -107,7 +107,7 @@ async function request<T>(
 export const api = {
   public: {
     getConfig: () => request<import('./types').PublicConfig>('/api/config/public'),
-    getCandles: (symbol: string, timeframe: import('./types').CandleTimeframe = '5s') =>
+    getCandles: (symbol: string, timeframe: import('./types').CandleTimeframe = '1m') =>
       request<import('./types').CandlesResponse>(
         `/api/market/candles/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(timeframe)}`
       ),
@@ -200,6 +200,7 @@ export const api = {
       amount: number;
       durationSeconds: number;
       walletType: 'DEMO' | 'REAL';
+      alignToCandle?: boolean;
     }) =>
       request<{ trade: import('./types').TradePosition; balance: number }>(
         '/api/trades/open',

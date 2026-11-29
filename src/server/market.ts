@@ -193,10 +193,10 @@ export class MarketEngine {
     this.broadcast({ type: 'market:tick', serverTime: nowSec, updates: tickUpdates });
 
     // Settle expired demo trades atomically
-    this.settleExpiredTrades(nowSec);
+    this.settleDueTrades(nowSec);
   }
 
-  private settleExpiredTrades(nowSec: number) {
+  settleDueTrades(nowSec = Math.floor(Date.now() / 1000)) {
     const expired = db
       .prepare("SELECT * FROM demo_trades WHERE status = 'OPEN' AND expires_at <= ?")
       .all(nowSec) as OpenTradeRow[];

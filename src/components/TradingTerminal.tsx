@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatBDT, formatPrice } from '../api';
+import { CHART_TIMEFRAME_OPTIONS, TIMEFRAME_SECONDS_MAP } from '../timeframes';
 import type {
   Asset,
   Candle,
@@ -46,13 +47,7 @@ interface TradingTerminalProps {
   onNavigateDeposit: () => void;
 }
 
-const EXPIRATIONS = [
-  { short: '15s', full: '15 seconds', seconds: 15 },
-  { short: '30s', full: '30 seconds', seconds: 30 },
-  { short: '1m', full: '1 minute', seconds: 60 },
-  { short: '2m', full: '2 minutes', seconds: 120 },
-  { short: '5m', full: '5 minutes', seconds: 300 },
-];
+const EXPIRATION_OPTIONS = CHART_TIMEFRAME_OPTIONS;
 
 function formatClockTime(epochSec: number): string {
   const d = new Date(epochSec * 1000);
@@ -89,7 +84,13 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
 }) => {
   const [walletMode, setWalletMode] = useState<'DEMO' | 'REAL'>('DEMO');
   const [amountInput, setAmountInput] = useState<string>(String(Math.max(100, limits.minTrade)));
-  const [durationSeconds, setDurationSeconds] = useState<number>(30);
+  const [durationSeconds, setDurationSeconds] = useState<number>(
+    TIMEFRAME_SECONDS_MAP[selectedTimeframe] || 60
+  );
+  const [expiryMenuOpen, setExpiryMenuOpen] = useState(false);
+  const expiryDropdownRef = useRef<HTMLDivElement | null>(null);
+  const lastSettledCheckRef = useRef<number>(0);
+
   const [openPositions, setOpenPositions] = useState<TradePosition[]>([]);
   const [closedPositions, setClosedPositions] = useState<TradePosition[]>([]);
   const [history, setHistory] = useState<TradingHistoryEntry[]>([]);
@@ -144,15 +145,45 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     loadTrades();
   }, [userSession?.user.id]);
 
+  // Synchronize trade expiration automatically whenever the selected chart timeframe changes
+  useEffect(() => {
+    const tfSeconds = TIMEFRAME_SECONDS_MAP[selectedTimeframe];
+    if (tfSeconds && EXPIRATION_OPTIONS.some((o) => o.seconds === tfSeconds)) {
+      setDurationSeconds(tfSeconds);
+    }
+  }, [selectedTimeframe]);
+
+  // Close expiration dropdown on outside tap/click
+  useEffect(() => {
+    if (!expiryMenuOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (expiryDropdownRef.current && !expiryDropdownRef.current.contains(e.target as Node)) {
+        setExpiryMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [expiryMenuOpen]);
+
+  // Live countdown ticker & automatic backend settlement check right at expiration
   useEffect(() => {
     const id = setInterval(() => {
       const syncedNow = Math.floor(Date.now() / 1000) + serverTimeOffsetSec;
       setNowSec(syncedNow);
-      if (userSession && openPositions.some((p) => p.expires_at <= syncedNow)) {
+      if (
+        userSession &&
+        openPositions.some((p) => p.expires_at <= syncedNow) &&
+        Date.now() - lastSettledCheckRef.current > 800
+      ) {
+        lastSettledCheckRef.current = Date.now();
         loadTrades();
         onRefreshUser();
       }
-    }, 1000);
+    }, 500);
     return () => clearInterval(id);
   }, [openPositions, userSession?.user.id, serverTimeOffsetSec]);
 
@@ -186,11 +217,14 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     return list.length > 0 ? list[0] : null;
   }, [openPositions, selectedAsset?.symbol]);
 
-  const displayStartEpoch = trackedTrade ? trackedTrade.opened_at : nowSec;
-  const displayEndEpoch = trackedTrade ? trackedTrade.expires_at : nowSec + durationSeconds;
+  const selectedExpiryOption =
+    EXPIRATION_OPTIONS.find((o) => o.seconds === durationSeconds) || EXPIRATION_OPTIONS[3];
+
+  const candleCloseEpoch = (Math.floor(nowSec / durationSeconds) + 1) * durationSeconds;
+  const displayEndEpoch = trackedTrade ? trackedTrade.expires_at : candleCloseEpoch;
   const displayRemainingSec = trackedTrade
     ? Math.max(0, trackedTrade.expires_at - nowSec)
-    : durationSeconds;
+    : Math.max(0, candleCloseEpoch - nowSec);
 
   const stepAmount = (delta: number) => {
     const base = Number.isFinite(parsedAmount) ? parsedAmount : limits.minTrade;
@@ -235,11 +269,12 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
         amount: parsedAmount,
         durationSeconds,
         walletType: 'DEMO',
+        alignToCandle: true,
       });
       setFeedbackMsg(
         `${direction === 'UP' ? 'BUY' : 'SELL'} ${selectedAsset.symbol} @ ${formatPrice(
           res.trade.entry_price
-        )} (${formatBDT(parsedAmount)})`
+        )} · Closes ${formatClockTime(res.trade.expires_at)}`
       );
       await loadTrades();
       onRefreshUser();
@@ -250,22 +285,15 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
     }
   };
 
-  const quickAmounts = [
-    limits.minTrade,
-    50,
-    100,
-    500,
-    1000,
-    limits.maxTrade,
-  ]
+  const quickAmounts = [50, 100, 500, 1000]
     .filter((v, idx, arr) => v >= limits.minTrade && v <= limits.maxTrade && arr.indexOf(v) === idx)
-    .slice(0, 5);
+    .slice(0, 4);
 
   return (
-    <div className="space-y-2.5 sm:space-y-3 overflow-x-hidden">
-      {/* Main Responsive Grid: Chart on left/top, Streamlined Controls below chart on mobile / right on desktop */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 sm:gap-3.5 items-stretch">
-        {/* A. Main Centered Candlestick Chart */}
+    <div className="space-y-2 sm:space-y-3">
+      {/* Main Responsive Grid: Big Chart on left/top, Compact Controls below chart on mobile / right on desktop */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 sm:gap-3.5 items-stretch">
+        {/* A. Large Centered Candlestick Chart + Compact Indicator/Timeframe Strip */}
         <div className="lg:col-span-8 xl:col-span-9">
           <CandlestickChart
             symbol={selectedAsset?.symbol || 'EUR/USD'}
@@ -282,28 +310,23 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
         </div>
 
         {/* Compact Mobile-First Trading Control Dock */}
-        <div className="lg:col-span-4 xl:col-span-3 bg-[#111827] border border-slate-800/80 rounded-2xl p-2.5 sm:p-3.5 flex flex-col justify-between gap-2.5">
-          {/* B. Market Selector + Integrated Wallet Mode Row directly below Chart */}
-          <div className="flex items-center justify-between gap-2">
+        <div className="lg:col-span-4 xl:col-span-3 bg-[#111827] border border-slate-800/80 rounded-2xl p-2 sm:p-3 flex flex-col justify-between gap-2">
+          {/* 4. Compact Market Selector + Demo/Real Balance Row */}
+          <div className="flex items-center justify-between gap-1.5">
             <button
               type="button"
               onClick={() => setAssetPickerOpen(true)}
-              className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 min-h-[42px] rounded-xl bg-[#0A0E17] border border-slate-700/80 hover:border-blue-500/70 transition-colors"
+              className="flex-1 min-w-0 flex items-center justify-between gap-1.5 px-2.5 py-1.5 min-h-[38px] rounded-xl bg-[#0A0E17] border border-slate-700/80 hover:border-blue-500/70 transition-colors cursor-pointer"
             >
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <span className="font-display font-bold text-xs sm:text-sm text-slate-100 truncate">
                   {selectedAsset?.symbol || 'EUR/USD'}
                 </span>
-                <span className="text-xs font-mono font-bold text-emerald-400 shrink-0">
+                <span className="text-[11px] font-mono font-bold text-emerald-400 shrink-0">
                   +{Math.round(payoutRate * 100)}%
                 </span>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <span className="text-[11px] font-mono tabular-nums text-slate-400 hidden sm:inline">
-                  {formatPrice(currentPrice)}
-                </span>
-                <ChevronDown className="w-4 h-4 text-slate-400" />
-              </div>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             </button>
 
             {/* Compact Wallet Switcher */}
@@ -314,16 +337,16 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   setWalletMode('DEMO');
                   setErrorMsg(null);
                 }}
-                className={`px-2 py-1 min-h-[38px] rounded-lg text-left transition-colors ${
+                className={`px-2 py-1 min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
                   walletMode === 'DEMO'
                     ? 'bg-blue-600 text-white'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <div className="text-[9px] font-semibold uppercase tracking-wider leading-none opacity-90">
+                <div className="text-[8.5px] font-semibold uppercase tracking-wider leading-none opacity-90">
                   DEMO
                 </div>
-                <div className="text-[11px] font-mono font-bold tabular-nums leading-tight mt-0.5">
+                <div className="text-[10.5px] font-mono font-bold tabular-nums leading-tight mt-0.5">
                   {userSession ? formatBDT(userSession.demoAccount.balance) : '—'}
                 </div>
               </button>
@@ -334,33 +357,34 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   setWalletMode('REAL');
                   setErrorMsg(null);
                 }}
-                className={`px-2 py-1 min-h-[38px] rounded-lg text-left transition-colors ${
+                className={`px-2 py-1 min-h-[34px] rounded-lg text-left transition-colors cursor-pointer ${
                   walletMode === 'REAL'
                     ? 'bg-slate-800 text-amber-300'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <div className="flex items-center gap-0.5 text-[9px] font-semibold uppercase tracking-wider leading-none">
+                <div className="flex items-center gap-0.5 text-[8.5px] font-semibold uppercase tracking-wider leading-none">
                   <Lock className="w-2.5 h-2.5" />
                   <span>REAL</span>
                 </div>
-                <div className="text-[11px] font-mono font-bold tabular-nums leading-tight mt-0.5">
+                <div className="text-[10.5px] font-mono font-bold tabular-nums leading-tight mt-0.5">
                   {userSession ? formatBDT(userSession.realWallet.balance) : '—'}
                 </div>
               </button>
             </div>
           </div>
 
-          {/* C & D. Compact 2-Column Time/Expiration & Investment Controls */}
-          <div className="grid grid-cols-2 gap-2">
-            {/* Left: Time & Live Expiration Countdown */}
-            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-2 flex flex-col justify-between gap-1.5">
+          {/* 5. Compact 2-Column Time/Expiration Dropdown & Investment Controls */}
+          <div className="grid grid-cols-2 gap-1.5">
+            {/* Left: Candle-Synced Expiration Dropdown & Live Countdown */}
+            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 flex flex-col justify-between gap-1.5">
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[11px] text-slate-400 font-medium inline-flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-blue-400" />
-                  <span>Time</span>
+                <span className="text-[10.5px] text-slate-400 font-medium inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-blue-400 shrink-0" />
+                  <span>{trackedTrade ? 'Closing' : 'Expiry'}</span>
                 </span>
                 <span
+                  aria-label="Trade expiration countdown"
                   className={`text-xs font-mono font-bold tabular-nums ${
                     trackedTrade ? 'text-amber-300' : 'text-blue-400'
                   }`}
@@ -369,38 +393,72 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                 </span>
               </div>
 
-              {/* Touch-friendly 5-duration selector */}
-              <div className="grid grid-cols-5 gap-1">
-                {EXPIRATIONS.map((exp) => (
-                  <button
-                    key={exp.seconds}
-                    type="button"
-                    title={exp.full}
-                    onClick={() => setDurationSeconds(exp.seconds)}
-                    className={`py-1.5 min-h-[32px] text-[10.5px] font-mono font-semibold rounded-md border transition-colors ${
-                      durationSeconds === exp.seconds
-                        ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                        : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-200'
+              {/* Compact Expiration Dropdown Selector */}
+              <div ref={expiryDropdownRef} className="relative">
+                <button
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={expiryMenuOpen}
+                  aria-label={`Trade expiration ${selectedExpiryOption.fullLabel}`}
+                  onClick={() => setExpiryMenuOpen((v) => !v)}
+                  className="w-full min-h-[32px] px-2 py-1 rounded-lg bg-[#111827] border border-slate-700/80 hover:border-blue-500/70 flex items-center justify-between gap-1 text-xs font-mono font-semibold text-slate-100 transition-colors cursor-pointer"
+                >
+                  <span className="truncate">{selectedExpiryOption.fullLabel}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                      expiryMenuOpen ? 'rotate-180' : ''
                     }`}
+                  />
+                </button>
+
+                {expiryMenuOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Trade expiration options"
+                    className="absolute bottom-full left-0 mb-1.5 w-36 bg-[#0D1320] border border-slate-700/90 rounded-xl shadow-2xl py-1 z-40"
                   >
-                    {exp.short}
-                  </button>
-                ))}
+                    {EXPIRATION_OPTIONS.map((opt) => {
+                      const isActive = opt.seconds === durationSeconds;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onClick={() => {
+                            setDurationSeconds(opt.seconds);
+                            setExpiryMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-blue-600/20 text-blue-300 font-semibold'
+                              : 'text-slate-300 hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <span>{opt.fullLabel}</span>
+                          <span className="font-mono text-[11px] opacity-75">{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 pt-0.5 border-t border-slate-800/70">
-                <span>S {formatClockTime(displayStartEpoch)}</span>
-                <span>E {formatClockTime(displayEndEpoch)}</span>
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500">
+                <span>{trackedTrade ? 'Trade End' : 'Candle Close'}</span>
+                <span className={trackedTrade ? 'text-amber-300/90' : 'text-slate-400'}>
+                  {formatClockTime(displayEndEpoch)}
+                </span>
               </div>
             </div>
 
-            {/* Right: Investment Amount Stepper + Quick Chips */}
-            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-2 flex flex-col justify-between gap-1.5">
+            {/* Right: Compact Investment Amount Stepper & Quick Chips */}
+            <div className="bg-[#0A0E17] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 flex flex-col justify-between gap-1.5">
               <div className="flex items-center justify-between gap-1">
-                <label htmlFor="trade-amount" className="text-[11px] text-slate-400 font-medium">
-                  Investment
+                <label htmlFor="trade-amount" className="text-[10.5px] text-slate-400 font-medium">
+                  Amount
                 </label>
-                <span className="text-[10px] font-mono text-slate-500">
+                <span className="text-[9.5px] font-mono text-slate-500">
                   {formatBDT(limits.minTrade)}–{formatBDT(limits.maxTrade)}
                 </span>
               </div>
@@ -410,12 +468,12 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                   type="button"
                   aria-label="Decrease amount"
                   onClick={() => stepAmount(-50)}
-                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors"
+                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
                 >
                   <Minus className="w-3.5 h-3.5" />
                 </button>
                 <div className="relative flex-1 min-w-0">
-                  <span className="absolute left-2 top-1/2 -translate-y-1/2 font-mono text-xs text-slate-400 pointer-events-none">
+                  <span className="absolute left-1.5 top-1/2 -translate-y-1/2 font-mono text-[11px] text-slate-400 pointer-events-none">
                     ৳
                   </span>
                   <input
@@ -429,20 +487,20 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                       setAmountInput(e.target.value);
                       setErrorMsg(null);
                     }}
-                    className="w-full h-8 bg-[#111827] border border-slate-700/80 focus:border-blue-500 rounded-lg pl-5 pr-1 text-center text-xs font-mono font-bold tabular-nums text-slate-100 outline-none"
+                    className="w-full h-8 bg-[#111827] border border-slate-700/80 focus:border-blue-500 rounded-lg pl-4 pr-1 text-center text-xs font-mono font-bold tabular-nums text-slate-100 outline-none"
                   />
                 </div>
                 <button
                   type="button"
                   aria-label="Increase amount"
                   onClick={() => stepAmount(50)}
-                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors"
+                  className="w-8 h-8 shrink-0 rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
               </div>
 
-              <div className="flex items-center gap-1 overflow-x-auto">
+              <div className="grid grid-cols-4 gap-1">
                 {quickAmounts.map((q) => (
                   <button
                     key={q}
@@ -451,7 +509,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
                       setAmountInput(String(q));
                       setErrorMsg(null);
                     }}
-                    className={`flex-1 min-w-0 px-1 py-0.5 text-[10px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap ${
+                    className={`min-h-[26px] px-0.5 text-[10px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap cursor-pointer ${
                       Number(amountInput) === q
                         ? 'bg-slate-800 border-slate-600 text-slate-100'
                         : 'bg-[#111827] border-slate-800 text-slate-400 hover:text-slate-200'
@@ -470,8 +528,8 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             </p>
           )}
 
-          {/* E. Dynamic Payout & Total Return Readout */}
-          <div className="flex items-center justify-between gap-2 px-1 py-0.5 text-xs">
+          {/* 6. Payout & Total Return Readout */}
+          <div className="flex items-center justify-between gap-2 px-1 text-[11.5px] sm:text-xs">
             <div className="text-slate-400">
               Payout{' '}
               <span className="font-mono font-semibold text-emerald-400">
@@ -488,7 +546,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
 
           {/* Alerts */}
           {walletMode === 'REAL' && !compliance.realTradingEnabled && (
-            <div className="p-2 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+            <div className="p-1.5 rounded-xl bg-amber-950/35 border border-amber-700/50 text-[11px] text-amber-200 flex items-center justify-between gap-2">
               <span className="truncate">Real Wallet locked pending KYC/regulatory setup.</span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -515,18 +573,18 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
             </div>
           )}
           {feedbackMsg && (
-            <div className="p-2 rounded-xl bg-emerald-950/40 border border-emerald-800/60 text-xs text-emerald-200 font-mono">
+            <div className="p-1.5 rounded-xl bg-emerald-950/40 border border-emerald-800/60 text-[11px] text-emerald-200 font-mono">
               {feedbackMsg}
             </div>
           )}
 
-          {/* F. Prominent Green BUY & Red SELL Action Buttons */}
-          <div className="grid grid-cols-2 gap-2.5">
+          {/* 7. Large Green BUY & Red SELL Buttons */}
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               disabled={submitting || walletMode === 'REAL'}
               onClick={() => handleOpenTrade('UP')}
-              className="flex items-center justify-center gap-1.5 py-3 min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center justify-center gap-1.5 py-2.5 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
             >
               <ArrowUpRight className="w-5 h-5" />
               <span>BUY</span>
@@ -535,7 +593,7 @@ export const TradingTerminal: React.FC<TradingTerminalProps> = ({
               type="button"
               disabled={submitting || walletMode === 'REAL'}
               onClick={() => handleOpenTrade('DOWN')}
-              className="flex items-center justify-center gap-1.5 py-3 min-h-[48px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
+              className="flex items-center justify-center gap-1.5 py-2.5 min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-bold text-sm sm:text-base transition-all whitespace-nowrap cursor-pointer"
             >
               <ArrowDownRight className="w-5 h-5" />
               <span>SELL</span>

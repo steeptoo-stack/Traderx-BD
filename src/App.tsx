@@ -409,9 +409,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0A0E17] text-slate-100 flex flex-col">
-      {/* Compact 3-Zone Top Header Bar (48px mobile / 56px desktop) */}
+      {/* Compact 3-Zone Top Header Bar (44px mobile / 52px desktop) */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0D1320]/95 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-12 sm:h-14 flex items-center justify-between gap-3">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-11 sm:h-[52px] flex items-center justify-between gap-3">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
@@ -452,7 +452,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => navigateTab('DEPOSIT')}
-              className="px-3.5 py-1.5 sm:px-4 sm:py-2 min-h-[34px] sm:min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 py-1.5 sm:px-4 sm:py-2 min-h-[32px] sm:min-h-[36px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-display font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Deposit
             </button>
@@ -461,7 +461,7 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2.5 sm:px-6 py-2.5 sm:py-4 space-y-3 pb-20 sm:pb-24">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2 sm:px-6 py-2 sm:py-3.5 space-y-2.5 pb-20 sm:pb-24">
         {activeTab === 'HOME' && config && (
           <TradingTerminal
             assets={config.assets}

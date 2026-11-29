@@ -802,7 +802,7 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
   }
 
   const parsedDuration = Number(durationSeconds);
-  const allowedDurations = [15, 30, 60, 120, 300];
+  const allowedDurations = [5, 15, 30, 60, 120, 300, 600];
   if (!allowedDurations.includes(parsedDuration)) {
     res.status(400).json({ error: 'Invalid expiration timeframe selected.' });
     return;
@@ -824,8 +824,11 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
     return;
   }
 
+  const alignToCandle = req.body?.alignToCandle !== false;
   const nowSec = Math.floor(Date.now() / 1000);
-  const expiresAt = nowSec + parsedDuration;
+  const expiresAt = alignToCandle
+    ? (Math.floor(nowSec / parsedDuration) + 1) * parsedDuration
+    : nowSec + parsedDuration;
   const potentialPayout = Number((parsedAmount * (1 + asset.payout_rate)).toFixed(2));
 
   try {
@@ -897,6 +900,9 @@ publicAndUserRouter.post('/trades/open', requireUser, (req: AuthedRequest, res) 
 
 publicAndUserRouter.get('/trades', requireUser, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
+  const nowSec = Math.floor(Date.now() / 1000);
+  marketEngine.settleDueTrades(nowSec);
+
   const openPositions = db
     .prepare("SELECT * FROM demo_trades WHERE user_id = ? AND status = 'OPEN' ORDER BY id DESC")
     .all(userId);
