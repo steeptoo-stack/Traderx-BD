@@ -6,12 +6,14 @@ interface UserAuthModalProps {
   open: boolean;
   onClose: () => void;
   onAuthenticated: () => Promise<void> | void;
+  onForgotPassword?: () => void;
 }
 
 export const UserAuthModal: React.FC<UserAuthModalProps> = ({
   open,
   onClose,
   onAuthenticated,
+  onForgotPassword,
 }) => {
   const [tab, setTab] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
   const [identifier, setIdentifier] = useState('');
@@ -159,6 +161,21 @@ export const UserAuthModal: React.FC<UserAuthModalProps> = ({
               required
               className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 outline-none focus:border-blue-500"
             />
+            {onForgotPassword && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    onClose();
+                    onForgotPassword();
+                  }}
+                  className="text-xs font-medium text-blue-400 hover:text-blue-300 transition-colors cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
+            )}
             {errorMsg && <p className="text-xs text-rose-400">{errorMsg}</p>}
             <button
               type="submit"

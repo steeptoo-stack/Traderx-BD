@@ -23,6 +23,8 @@ import { RewardsPage } from './components/RewardsPage';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { AdminPortal } from './components/AdminPortal';
 import { UserAuthModal } from './components/UserAuthModal';
+import { ForgotPasswordPage } from './components/ForgotPasswordPage';
+import { ResetPasswordPage } from './components/ResetPasswordPage';
 
 type AppTab =
   | 'HOME'
@@ -32,7 +34,9 @@ type AppTab =
   | 'MESSAGES'
   | 'DEPOSIT'
   | 'WITHDRAW'
-  | 'ADMIN';
+  | 'ADMIN'
+  | 'FORGOT_PASSWORD'
+  | 'RESET_PASSWORD';
 
 interface CandleSeriesState {
   candles: Candle[];
@@ -41,8 +45,11 @@ interface CandleSeriesState {
 }
 
 function getInitialTabFromPath(): AppTab {
-  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
-    return 'ADMIN';
+  if (typeof window !== 'undefined') {
+    const path = window.location.pathname;
+    if (path.startsWith('/admin')) return 'ADMIN';
+    if (path.startsWith('/forgot-password')) return 'FORGOT_PASSWORD';
+    if (path.startsWith('/reset-password')) return 'RESET_PASSWORD';
   }
   return 'HOME';
 }
@@ -68,8 +75,15 @@ export default function App() {
   const navigateTab = useCallback((tab: AppTab) => {
     setActiveTab(tab);
     if (typeof window !== 'undefined') {
-      const targetPath = tab === 'ADMIN' ? '/admin' : '/';
-      if (window.location.pathname !== targetPath) {
+      const targetPath =
+        tab === 'ADMIN'
+          ? '/admin'
+          : tab === 'FORGOT_PASSWORD'
+          ? '/forgot-password'
+          : tab === 'RESET_PASSWORD'
+          ? '/reset-password'
+          : '/';
+      if (window.location.pathname !== targetPath || (targetPath === '/' && window.location.search)) {
         window.history.pushState({ tab }, '', targetPath);
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -386,7 +400,9 @@ export default function App() {
       {/* Main Content Container */}
       <main
         className={`flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 space-y-4 ${
-          activeTab !== 'ADMIN' ? 'pb-24' : 'pb-8'
+          activeTab !== 'ADMIN' && activeTab !== 'FORGOT_PASSWORD' && activeTab !== 'RESET_PASSWORD'
+            ? 'pb-24'
+            : 'pb-8'
         }`}
       >
         {activeTab === 'HOME' && config && (
@@ -478,54 +494,76 @@ export default function App() {
         {activeTab === 'ADMIN' && (
           <AdminPortal onPublicConfigChanged={fetchPublicConfig} />
         )}
+
+        {activeTab === 'FORGOT_PASSWORD' && (
+          <ForgotPasswordPage
+            onBackToSignIn={() => {
+              navigateTab('HOME');
+              setAuthModalOpen(true);
+            }}
+          />
+        )}
+
+        {activeTab === 'RESET_PASSWORD' && (
+          <ResetPasswordPage
+            onBackToSignIn={() => {
+              navigateTab('HOME');
+              setAuthModalOpen(true);
+            }}
+            onRequestNewLink={() => navigateTab('FORGOT_PASSWORD')}
+          />
+        )}
       </main>
 
       {/* Fixed 5-Item Bottom Navigation Bar */}
-      {activeTab !== 'ADMIN' && (
-        <nav
-          aria-label="Primary bottom navigation"
-          className="fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-800/80"
-        >
-          <div className="max-w-3xl mx-auto h-full grid grid-cols-5">
-            {(
-              [
-                { key: 'HOME', label: 'Home', icon: Home },
-                { key: 'SUPPORT', label: 'Help', icon: HelpCircle },
-                { key: 'PROFILE', label: 'Profile', icon: User },
-                { key: 'REWARDS', label: 'Rewards', icon: Award },
-                {
-                  key: 'MESSAGES',
-                  label: unreadNotifs > 0 ? `Messages (${unreadNotifs})` : 'Messages',
-                  icon: MessageSquare,
-                },
-              ] as const
-            ).map((item) => {
-              const Icon = item.icon;
-              const isActive = activeTab === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => navigateTab(item.key)}
-                  className={`flex flex-col items-center justify-center gap-1 min-h-[48px] px-1 transition-colors ${
-                    isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="w-5 h-5" />
-                  <span className="text-[11px] font-medium truncate max-w-full">
-                    {item.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </nav>
-      )}
+      {activeTab !== 'ADMIN' &&
+        activeTab !== 'FORGOT_PASSWORD' &&
+        activeTab !== 'RESET_PASSWORD' && (
+          <nav
+            aria-label="Primary bottom navigation"
+            className="fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-800/80"
+          >
+            <div className="max-w-3xl mx-auto h-full grid grid-cols-5">
+              {(
+                [
+                  { key: 'HOME', label: 'Home', icon: Home },
+                  { key: 'SUPPORT', label: 'Help', icon: HelpCircle },
+                  { key: 'PROFILE', label: 'Profile', icon: User },
+                  { key: 'REWARDS', label: 'Rewards', icon: Award },
+                  {
+                    key: 'MESSAGES',
+                    label: unreadNotifs > 0 ? `Messages (${unreadNotifs})` : 'Messages',
+                    icon: MessageSquare,
+                  },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => navigateTab(item.key)}
+                    className={`flex flex-col items-center justify-center gap-1 min-h-[48px] px-1 transition-colors ${
+                      isActive ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-5 h-5" />
+                    <span className="text-[11px] font-medium truncate max-w-full">
+                      {item.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        )}
 
       <UserAuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={fetchUserSession}
+        onForgotPassword={() => navigateTab('FORGOT_PASSWORD')}
       />
     </div>
   );

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import {
   db,
@@ -7,7 +8,19 @@ import {
   hashPasswordSync,
   verifyPasswordSync,
 } from '../db.ts';
-import { type AuthedRequest, requireUser, signToken } from '../auth.ts';
+import {
+  type AuthedRequest,
+  checkAuthRateLimit,
+  hashResetToken,
+  requireUser,
+  signToken,
+} from '../auth.ts';
+import {
+  getMissingEmailConfigKeys,
+  isEmailServiceConfigured,
+  resolveAppBaseUrl,
+  sendPasswordResetEmail,
+} from '../email.ts';
 import { marketEngine } from '../market.ts';
 import {
   aggregateCandlesByInterval,
@@ -175,12 +188,23 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
       `Your Demo Wallet has been credited with virtual ৳${startingBalance.toLocaleString('en-BD')}. Real Wallet remains locked until legal and KYC authorization.`
     );
   });
-  tx();
+
+  try {
+    tx();
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes('UNIQUE')) {
+      res.status(409).json({ error: 'Username or email is already registered.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to create trader account.' });
+    return;
+  }
 
   const token = signToken({
     kind: 'user',
     userId,
     username: cleanUsername,
+    tv: 1,
     exp: Date.now() + 24 * 60 * 60 * 1000,
   });
 
@@ -196,7 +220,7 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
   const cleanId = identifier.trim().toLowerCase();
   const user = db
     .prepare(
-      'SELECT id, username, email, password_hash, status, is_demo_sandbox FROM users WHERE lower(username) = ? OR lower(email) = ?'
+      'SELECT id, username, email, password_hash, status, is_demo_sandbox, token_version FROM users WHERE lower(username) = ? OR lower(email) = ?'
     )
     .get(cleanId, cleanId) as
     | {
@@ -206,6 +230,7 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
         password_hash: string;
         status: string;
         is_demo_sandbox: number;
+        token_version: number;
       }
     | undefined;
 
@@ -224,6 +249,7 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
     kind: 'user',
     userId: user.id,
     username: user.username,
+    tv: user.token_version,
     exp: Date.now() + 24 * 60 * 60 * 1000,
   });
 
@@ -233,8 +259,8 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
 // Dedicated sandbox demo session for immediate evaluation of `trader123`
 publicAndUserRouter.post('/auth/demo-session', (_req, res) => {
   const demoUser = db
-    .prepare('SELECT id, username, status FROM users WHERE username = ? AND is_demo_sandbox = 1')
-    .get('trader123') as { id: number; username: string; status: string } | undefined;
+    .prepare('SELECT id, username, status, token_version FROM users WHERE username = ? AND is_demo_sandbox = 1')
+    .get('trader123') as { id: number; username: string; status: string; token_version: number } | undefined;
 
   if (!demoUser || demoUser.status !== 'ACTIVE') {
     res.status(404).json({ error: 'Demo sandbox account is unavailable.' });
@@ -246,10 +272,290 @@ publicAndUserRouter.post('/auth/demo-session', (_req, res) => {
     kind: 'user',
     userId: demoUser.id,
     username: demoUser.username,
+    tv: demoUser.token_version,
     exp: Date.now() + 24 * 60 * 60 * 1000,
   });
 
   res.json({ token, userId: demoUser.id, username: demoUser.username });
+});
+
+// ---------------------------------------------------------------------------
+// PASSWORD RECOVERY & EMAIL-BASED RESET
+// ---------------------------------------------------------------------------
+
+const GENERIC_FORGOT_PASSWORD_MSG =
+  'If an account with that email address exists, a password reset link has been sent. Please check your inbox and spam folder.';
+
+const RESET_TOKEN_FORMAT_RE = /^[a-f0-9]{64}$/i;
+
+function validateStrongPassword(pw: string): string | null {
+  if (pw.length < 8 || pw.length > 128) {
+    return 'Password must be between 8 and 128 characters.';
+  }
+  if (!/[A-Z]/.test(pw)) {
+    return 'Password must include at least one uppercase letter.';
+  }
+  if (!/[a-z]/.test(pw)) {
+    return 'Password must include at least one lowercase letter.';
+  }
+  if (!/[0-9]/.test(pw)) {
+    return 'Password must include at least one number.';
+  }
+  return null;
+}
+
+publicAndUserRouter.post('/auth/forgot-password', async (req, res) => {
+  const clientIp = (req.ip || 'unknown').slice(0, 64);
+  const ipLimit = checkAuthRateLimit(`forgot_ip:${clientIp}`, 10, 15 * 60);
+  if (!ipLimit.allowed) {
+    res.status(429).json({
+      error: `Too many password reset requests. Please try again in ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s).`,
+    });
+    return;
+  }
+
+  const { email } = req.body ?? {};
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    res.status(400).json({ error: 'Please enter a valid registered email address.' });
+    return;
+  }
+
+  if (!isEmailServiceConfigured()) {
+    const missing = getMissingEmailConfigKeys();
+    res.status(503).json({
+      error: `Email delivery service is not configured on the server (${missing.join(', ')}). Please ask the platform administrator to configure SMTP settings.`,
+      code: 'EMAIL_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const user = db
+    .prepare(
+      'SELECT id, email, status, is_demo_sandbox FROM users WHERE lower(email) = ?'
+    )
+    .get(cleanEmail) as
+    | { id: number; email: string; status: string; is_demo_sandbox: number }
+    | undefined;
+
+  if (!user || user.is_demo_sandbox === 1 || user.status !== 'ACTIVE') {
+    res.json({ ok: true, message: GENERIC_FORGOT_PASSWORD_MSG });
+    return;
+  }
+
+  // Silent per-account cooldown prevents inbox flooding without leaking registration status
+  const acctLimit = checkAuthRateLimit(`forgot_acct:${user.id}`, 3, 15 * 60);
+  if (!acctLimit.allowed) {
+    res.json({ ok: true, message: GENERIC_FORGOT_PASSWORD_MSG });
+    return;
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashResetToken(rawToken);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiresAt = nowSec + 15 * 60;
+
+  let tokenRowId = 0;
+  const issueTx = db.transaction(() => {
+    db.prepare(
+      'UPDATE password_reset_tokens SET invalidated_at = ? WHERE user_id = ? AND used_at IS NULL AND invalidated_at IS NULL'
+    ).run(nowSec, user.id);
+
+    const ins = db
+      .prepare(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, requested_ip, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(user.id, tokenHash, expiresAt, clientIp, nowSec);
+    tokenRowId = Number(ins.lastInsertRowid);
+  });
+  issueTx();
+
+  const appBaseUrl = resolveAppBaseUrl(req);
+  const resetUrl = `${appBaseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+  try {
+    await sendPasswordResetEmail(user.email, resetUrl);
+  } catch {
+    db.prepare('UPDATE password_reset_tokens SET invalidated_at = ? WHERE id = ?').run(
+      Math.floor(Date.now() / 1000),
+      tokenRowId
+    );
+    res.status(502).json({
+      error: 'Unable to send password recovery email at this time. Please check server SMTP configuration or try again later.',
+    });
+    return;
+  }
+
+  res.json({ ok: true, message: GENERIC_FORGOT_PASSWORD_MSG });
+});
+
+publicAndUserRouter.post('/auth/validate-reset-token', (req, res) => {
+  const clientIp = (req.ip || 'unknown').slice(0, 64);
+  const ipLimit = checkAuthRateLimit(`validate_reset_ip:${clientIp}`, 20, 15 * 60);
+  if (!ipLimit.allowed) {
+    res.status(429).json({
+      valid: false,
+      error: 'Too many validation attempts. Please try again later.',
+    });
+    return;
+  }
+
+  const { token } = req.body ?? {};
+  if (typeof token !== 'string' || !RESET_TOKEN_FORMAT_RE.test(token.trim())) {
+    res.status(400).json({
+      valid: false,
+      error: 'This password reset link is invalid or has expired. Please request a new reset link.',
+    });
+    return;
+  }
+
+  const tokenHash = hashResetToken(token.trim());
+  const nowSec = Math.floor(Date.now() / 1000);
+  const row = db
+    .prepare(
+      `SELECT prt.id, prt.expires_at, prt.used_at, prt.invalidated_at, u.status, u.is_demo_sandbox
+       FROM password_reset_tokens prt
+       JOIN users u ON u.id = prt.user_id
+       WHERE prt.token_hash = ?`
+    )
+    .get(tokenHash) as
+    | {
+        id: number;
+        expires_at: number;
+        used_at: number | null;
+        invalidated_at: number | null;
+        status: string;
+        is_demo_sandbox: number;
+      }
+    | undefined;
+
+  if (
+    !row ||
+    row.used_at !== null ||
+    row.invalidated_at !== null ||
+    row.expires_at <= nowSec ||
+    row.status !== 'ACTIVE' ||
+    row.is_demo_sandbox === 1
+  ) {
+    res.status(400).json({
+      valid: false,
+      error: 'This password reset link is invalid or has expired. Please request a new reset link.',
+    });
+    return;
+  }
+
+  res.json({ valid: true, expiresAt: row.expires_at });
+});
+
+publicAndUserRouter.post('/auth/reset-password', (req, res) => {
+  const clientIp = (req.ip || 'unknown').slice(0, 64);
+  const ipLimit = checkAuthRateLimit(`reset_ip:${clientIp}`, 10, 15 * 60);
+  if (!ipLimit.allowed) {
+    res.status(429).json({
+      error: 'Too many password reset attempts. Please try again later.',
+    });
+    return;
+  }
+
+  const { token, newPassword, confirmPassword } = req.body ?? {};
+  if (typeof token !== 'string' || !RESET_TOKEN_FORMAT_RE.test(token.trim())) {
+    res.status(400).json({
+      error: 'This password reset link is invalid or has expired. Please request a new reset link.',
+    });
+    return;
+  }
+  if (typeof newPassword !== 'string' || typeof confirmPassword !== 'string') {
+    res.status(400).json({ error: 'New password and confirmation are required.' });
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    res.status(400).json({ error: 'Passwords do not match.' });
+    return;
+  }
+
+  const strengthError = validateStrongPassword(newPassword);
+  if (strengthError) {
+    res.status(400).json({ error: strengthError });
+    return;
+  }
+
+  const tokenHash = hashResetToken(token.trim());
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nextHash = hashPasswordSync(newPassword);
+
+  try {
+    const resetTx = db.transaction(() => {
+      const row = db
+        .prepare(
+          `SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, prt.invalidated_at,
+                  u.status, u.is_demo_sandbox
+           FROM password_reset_tokens prt
+           JOIN users u ON u.id = prt.user_id
+           WHERE prt.token_hash = ?`
+        )
+        .get(tokenHash) as
+        | {
+            id: number;
+            user_id: number;
+            expires_at: number;
+            used_at: number | null;
+            invalidated_at: number | null;
+            status: string;
+            is_demo_sandbox: number;
+          }
+        | undefined;
+
+      if (
+        !row ||
+        row.used_at !== null ||
+        row.invalidated_at !== null ||
+        row.expires_at <= nowSec ||
+        row.status !== 'ACTIVE' ||
+        row.is_demo_sandbox === 1
+      ) {
+        throw new Error('INVALID_OR_EXPIRED_TOKEN');
+      }
+
+      const markUsed = db
+        .prepare(
+          'UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND invalidated_at IS NULL'
+        )
+        .run(nowSec, row.id);
+      if (markUsed.changes !== 1) {
+        throw new Error('INVALID_OR_EXPIRED_TOKEN');
+      }
+
+      db.prepare(
+        'UPDATE password_reset_tokens SET invalidated_at = ? WHERE user_id = ? AND id != ? AND used_at IS NULL AND invalidated_at IS NULL'
+      ).run(nowSec, row.user_id, row.id);
+
+      db.prepare(
+        'UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?'
+      ).run(nextHash, row.user_id);
+
+      db.prepare(
+        `INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
+         VALUES ('USER', ?, 'SECURITY_ALERT', 'Password Reset Completed', 'Your TRADERX BD password was reset and all previous active sessions were signed out.')`
+      ).run(row.user_id);
+    });
+
+    resetTx();
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'INVALID_OR_EXPIRED_TOKEN') {
+      res.status(400).json({
+        error: 'This password reset link is invalid or has expired. Please request a new reset link.',
+      });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to reset password right now.' });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    message: 'Your password has been successfully reset. You can now sign in with your new password.',
+  });
 });
 
 publicAndUserRouter.get('/auth/me', requireUser, (req: AuthedRequest, res) => {

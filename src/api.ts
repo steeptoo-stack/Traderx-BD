@@ -34,10 +34,28 @@ export function formatPrice(price: number): string {
   return price > 100 ? price.toFixed(2) : price.toFixed(5);
 }
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+function resolveApiBase(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  const normalized = raw.replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (normalized) return normalized;
+
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    if (
+      host === 'traderx-bd.vercel.app' ||
+      /^traderx-bd-[a-z0-9-]+\.vercel\.app$/.test(host)
+    ) {
+      return 'https://traderx-bd-backend.onrender.com';
+    }
+  }
+  return '';
+}
+
+const API_BASE = resolveApiBase();
 
 export function apiUrl(path: string): string {
-  return `${API_BASE}${path}`;
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE}${cleanPath}`;
 }
 
 export function getWebSocketUrl(): string {
@@ -69,10 +87,13 @@ async function request<T>(
     headers.set('Authorization', `Bearer ${adminToken}`);
   }
 
-  const res = await fetch(apiUrl(url), { ...options, headers });
+  const targetUrl = apiUrl(url);
+  const res = await fetch(targetUrl, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`) as Error & {
+    const err = new Error(
+      data.error || `Request failed (${res.status}) at ${targetUrl}`
+    ) as Error & {
       status?: number;
       requires2FA?: boolean;
     };
@@ -111,6 +132,24 @@ export const api = {
     demoSession: () =>
       request<{ token: string; userId: number; username: string }>('/api/auth/demo-session', {
         method: 'POST',
+      }),
+    forgotPassword: (email: string) =>
+      request<{ ok: boolean; message: string }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }),
+    validateResetToken: (token: string) =>
+      request<{ valid: boolean; expiresAt?: number; error?: string }>(
+        '/api/auth/validate-reset-token',
+        {
+          method: 'POST',
+          body: JSON.stringify({ token }),
+        }
+      ),
+    resetPassword: (body: { token: string; newPassword: string; confirmPassword: string }) =>
+      request<{ ok: boolean; message: string }>('/api/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
     me: () => request<import('./types').UserSessionData>('/api/auth/me', {}, 'user'),
     updateProfile: (body: {

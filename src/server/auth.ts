@@ -22,6 +22,7 @@ export interface UserTokenPayload {
   kind: 'user';
   userId: number;
   username: string;
+  tv?: number;
   exp: number;
 }
 
@@ -140,6 +141,38 @@ export async function generateTotpQrDataUrl(username: string, secret: string): P
   return QRCode.toDataURL(uri, { width: 220, margin: 1 });
 }
 
+export function hashResetToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export function checkAuthRateLimit(
+  key: string,
+  maxRequests: number,
+  windowSeconds: number
+): { allowed: boolean; retryAfterSec: number } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const existing = db
+    .prepare('SELECT count, window_start FROM auth_rate_limits WHERE key = ?')
+    .get(key) as { count: number; window_start: number } | undefined;
+
+  if (!existing || nowSec - existing.window_start >= windowSeconds) {
+    db.prepare(
+      `INSERT INTO auth_rate_limits (key, count, window_start)
+       VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start`
+    ).run(key, nowSec);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  if (existing.count >= maxRequests) {
+    const retryAfterSec = Math.max(1, windowSeconds - (nowSec - existing.window_start));
+    return { allowed: false, retryAfterSec };
+  }
+
+  db.prepare('UPDATE auth_rate_limits SET count = count + 1 WHERE key = ?').run(key);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 export interface AuthedRequest extends Request {
   user?: {
     id: number;
@@ -149,6 +182,7 @@ export interface AuthedRequest extends Request {
     status: string;
     kyc_status: string;
     is_demo_sandbox: number;
+    token_version: number;
     created_at: string;
   };
   admin?: {
@@ -174,7 +208,7 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
   }
   const user = db
     .prepare(
-      'SELECT id, account_uid, username, email, status, kyc_status, is_demo_sandbox, created_at FROM users WHERE id = ?'
+      'SELECT id, account_uid, username, email, status, kyc_status, is_demo_sandbox, token_version, created_at FROM users WHERE id = ?'
     )
     .get(payload.userId) as
     | {
@@ -185,12 +219,18 @@ export function requireUser(req: AuthedRequest, res: Response, next: NextFunctio
         status: string;
         kyc_status: string;
         is_demo_sandbox: number;
+        token_version: number;
         created_at: string;
       }
     | undefined;
 
   if (!user || user.status !== 'ACTIVE') {
     res.status(403).json({ error: 'User account is suspended or unavailable.' });
+    return;
+  }
+  const tokenVersion = typeof payload.tv === 'number' ? payload.tv : 1;
+  if (tokenVersion !== user.token_version) {
+    res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
     return;
   }
   req.user = user;
