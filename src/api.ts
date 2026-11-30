@@ -1,6 +1,19 @@
-// Tokens kept strictly in JS memory — never persisted to localStorage or sessionStorage
+// Short-lived access tokens kept strictly in JS memory — never persisted to localStorage or sessionStorage.
+// Persistent authentication across browser reloads is backed by server-verified HttpOnly session cookies.
 let userToken: string | null = null;
 let adminToken: string | null = null;
+
+type AuthInvalidatedListener = () => void;
+let onUserAuthInvalidated: AuthInvalidatedListener | null = null;
+let onAdminAuthInvalidated: AuthInvalidatedListener | null = null;
+
+export function setOnUserAuthInvalidated(cb: AuthInvalidatedListener | null) {
+  onUserAuthInvalidated = cb;
+}
+
+export function setOnAdminAuthInvalidated(cb: AuthInvalidatedListener | null) {
+  onAdminAuthInvalidated = cb;
+}
 
 export function setUserToken(token: string | null) {
   userToken = token;
@@ -72,14 +85,140 @@ export function getWebSocketUrl(): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
+export interface RefreshUserSessionResponse {
+  authenticated: boolean;
+  token?: string;
+  userId?: number;
+  username?: string;
+  email?: string;
+  accountUid?: string;
+  role?: 'USER';
+  isDemoSandbox?: number;
+  error?: string;
+  status?: number;
+  transientError?: boolean;
+}
+
+export interface RefreshAdminSessionResponse {
+  authenticated: boolean;
+  token?: string;
+  admin?: import('./types').AdminUserRecord;
+  error?: string;
+  status?: number;
+  transientError?: boolean;
+}
+
+let userRefreshInFlight: Promise<RefreshUserSessionResponse> | null = null;
+let adminRefreshInFlight: Promise<RefreshAdminSessionResponse> | null = null;
+
+async function refreshUserSessionInternal(): Promise<RefreshUserSessionResponse> {
+  if (userRefreshInFlight) return userRefreshInFlight;
+  userRefreshInFlight = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/auth/refresh'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.authenticated && typeof data?.token === 'string') {
+        setUserToken(data.token);
+        return { ...data, authenticated: true, transientError: false };
+      }
+      if (res.status === 401 || res.status === 403) {
+        setUserToken(null);
+        return {
+          authenticated: false,
+          status: res.status,
+          error: data?.error || 'Session expired. Please sign in again.',
+          transientError: false,
+        };
+      }
+      return {
+        authenticated: false,
+        status: res.status,
+        error: data?.error || `Temporary server error (${res.status}).`,
+        transientError: true,
+      };
+    } catch {
+      return {
+        authenticated: false,
+        error: 'Network error while restoring session.',
+        transientError: true,
+      };
+    } finally {
+      userRefreshInFlight = null;
+    }
+  })();
+  return userRefreshInFlight;
+}
+
+async function refreshAdminSessionInternal(): Promise<RefreshAdminSessionResponse> {
+  if (adminRefreshInFlight) return adminRefreshInFlight;
+  adminRefreshInFlight = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/admin/auth/refresh'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.authenticated && typeof data?.token === 'string' && data?.admin) {
+        setAdminToken(data.token);
+        return { ...data, authenticated: true, transientError: false };
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAdminToken(null);
+        return {
+          authenticated: false,
+          status: res.status,
+          error: data?.error || 'Administrator session expired.',
+          transientError: false,
+        };
+      }
+      return {
+        authenticated: false,
+        status: res.status,
+        error: data?.error || `Temporary server error (${res.status}).`,
+        transientError: true,
+      };
+    } catch {
+      return {
+        authenticated: false,
+        error: 'Network error while restoring administrator session.',
+        transientError: true,
+      };
+    } finally {
+      adminRefreshInFlight = null;
+    }
+  })();
+  return adminRefreshInFlight;
+}
+
+const SKIP_REFRESH_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/demo-session',
+  '/api/auth/refresh',
+  '/api/auth/logout',
+  '/api/admin/auth/login',
+  '/api/admin/auth/bootstrap',
+  '/api/admin/auth/refresh',
+  '/api/admin/auth/logout',
+]);
+
 async function request<T>(
   url: string,
   options: RequestInit = {},
-  tokenKind: 'user' | 'admin' | 'none' = 'none'
+  tokenKind: 'user' | 'admin' | 'none' = 'none',
+  retriedAfterRefresh = false
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
   }
   if (tokenKind === 'user' && userToken) {
     headers.set('Authorization', `Bearer ${userToken}`);
@@ -88,8 +227,57 @@ async function request<T>(
   }
 
   const targetUrl = apiUrl(url);
-  const res = await fetch(targetUrl, { ...options, headers });
+  const res = await fetch(targetUrl, {
+    ...options,
+    credentials: 'include',
+    headers,
+  });
   const data = await res.json().catch(() => ({}));
+
+  if (
+    !res.ok &&
+    res.status === 401 &&
+    !retriedAfterRefresh &&
+    tokenKind !== 'none' &&
+    !SKIP_REFRESH_PATHS.has(url)
+  ) {
+    if (tokenKind === 'user') {
+      const refreshed = await refreshUserSessionInternal();
+      if (refreshed.authenticated && refreshed.token) {
+        return request<T>(url, options, tokenKind, true);
+      }
+      if (!refreshed.transientError) {
+        setUserToken(null);
+        onUserAuthInvalidated?.();
+      } else {
+        const transientErr = new Error(refreshed.error || 'Temporary network error restoring session.') as Error & {
+          status?: number;
+          transient?: boolean;
+        };
+        transientErr.status = refreshed.status || 503;
+        transientErr.transient = true;
+        throw transientErr;
+      }
+    } else if (tokenKind === 'admin') {
+      const refreshed = await refreshAdminSessionInternal();
+      if (refreshed.authenticated && refreshed.token) {
+        return request<T>(url, options, tokenKind, true);
+      }
+      if (!refreshed.transientError) {
+        setAdminToken(null);
+        onAdminAuthInvalidated?.();
+      } else {
+        const transientErr = new Error(refreshed.error || 'Temporary network error restoring administrator session.') as Error & {
+          status?: number;
+          transient?: boolean;
+        };
+        transientErr.status = refreshed.status || 503;
+        transientErr.transient = true;
+        throw transientErr;
+      }
+    }
+  }
+
   if (!res.ok) {
     const err = new Error(
       data.error || `Request failed (${res.status}) at ${targetUrl}`
@@ -131,6 +319,11 @@ export const api = {
       }),
     demoSession: () =>
       request<{ token: string; userId: number; username: string }>('/api/auth/demo-session', {
+        method: 'POST',
+      }),
+    refreshSession: () => refreshUserSessionInternal(),
+    logout: () =>
+      request<{ ok: boolean }>('/api/auth/logout', {
         method: 'POST',
       }),
     forgotPassword: (email: string) =>
@@ -308,6 +501,11 @@ export const api = {
       request<{ token: string; admin: import('./types').AdminUserRecord }>('/api/admin/auth/login', {
         method: 'POST',
         body: JSON.stringify(body),
+      }),
+    refreshSession: () => refreshAdminSessionInternal(),
+    logout: () =>
+      request<{ ok: boolean }>('/api/admin/auth/logout', {
+        method: 'POST',
       }),
     me: () => request<{ admin: import('./types').AdminUserRecord }>('/api/admin/auth/me', {}, 'admin'),
     getDashboard: () =>
@@ -586,12 +784,17 @@ export const api = {
         { method: 'POST', body: JSON.stringify({ code }) },
         'admin'
       ),
-    changePassword: (currentPassword: string, newPassword: string) =>
-      request<{ ok: boolean }>(
+    changePassword: async (currentPassword: string, newPassword: string) => {
+      const res = await request<{ ok: boolean; token?: string }>(
         '/api/admin/security/password',
         { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
         'admin'
-      ),
+      );
+      if (res.token) {
+        setAdminToken(res.token);
+      }
+      return res;
+    },
     getAdmins: () =>
       request<{
         admins: import('./types').AdminUserRecord[];

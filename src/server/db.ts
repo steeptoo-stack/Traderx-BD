@@ -429,6 +429,38 @@ export function initDatabase() {
 
     CREATE INDEX IF NOT EXISTS idx_deleted_email_blocklist_email
       ON deleted_email_blocklist(normalized_email);
+
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      token_version INTEGER NOT NULL DEFAULT 1,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      user_agent TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      last_used_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+      ON user_sessions(user_id, revoked_at, expires_at);
+
+    CREATE TABLE IF NOT EXISTS admin_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      admin_id INTEGER NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      token_version INTEGER NOT NULL DEFAULT 1,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      user_agent TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      last_used_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_admin_sessions_admin
+      ON admin_sessions(admin_id, revoked_at, expires_at);
   `);
 
   runSchemaMigrations();
@@ -470,6 +502,9 @@ function runSchemaMigrations() {
   if (!hasColumn('users', 'deleted_at')) {
     db.exec('ALTER TABLE users ADD COLUMN deleted_at TEXT');
   }
+  if (!hasColumn('admin_users', 'token_version')) {
+    db.exec('ALTER TABLE admin_users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+  }
 
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account_uid ON users(account_uid)');
   db.prepare(
@@ -483,6 +518,7 @@ function runSchemaMigrations() {
     "UPDATE users SET status = 'ACTIVE' WHERE LOWER(TRIM(COALESCE(status, ''))) IN ('', 'active') AND status != 'ACTIVE'"
   ).run();
   db.prepare('UPDATE users SET token_version = 1 WHERE token_version IS NULL OR token_version < 1').run();
+  db.prepare('UPDATE admin_users SET token_version = 1 WHERE token_version IS NULL OR token_version < 1').run();
   db.prepare(
     'UPDATE users SET account_permissions_json = \'{"canTrade":true,"canDeposit":true,"canWithdraw":true}\' WHERE account_permissions_json IS NULL OR TRIM(account_permissions_json) = \'\''
   ).run();

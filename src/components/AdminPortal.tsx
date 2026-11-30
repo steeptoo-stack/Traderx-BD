@@ -17,7 +17,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { api, formatBDT, setAdminToken } from '../api';
+import { api, formatBDT, getAdminToken, setAdminToken, setOnAdminAuthInvalidated } from '../api';
 import type {
   AccountStatusAuditLog,
   AdminDashboardStats,
@@ -89,6 +89,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
   onPublicConfigChanged,
 }) => {
   const [adminUser, setAdminUser] = useState<AdminUserRecord | null>(null);
+  const [checkingAdminAuth, setCheckingAdminAuth] = useState<boolean>(true);
   const [section, setSection] = useState<AdminSection>('DASHBOARD');
 
   const [stats, setStats] = useState<AdminDashboardStats | null>(null);
@@ -206,12 +207,64 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
   };
 
   useEffect(() => {
+    setOnAdminAuthInvalidated(() => {
+      setAdminToken(null);
+      setAdminUser(null);
+    });
+    return () => setOnAdminAuthInvalidated(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (getAdminToken()) {
+          const me = await api.admin.me();
+          if (active && me?.admin) {
+            setAdminUser(me.admin);
+          }
+          return;
+        }
+        let refreshed = await api.admin.refreshSession();
+        if (!refreshed.authenticated && refreshed.transientError) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          if (active) {
+            refreshed = await api.admin.refreshSession();
+          }
+        }
+        if (active && refreshed.authenticated && refreshed.admin) {
+          setAdminUser(refreshed.admin);
+        }
+      } catch {
+        // Admin auth gate remains visible if session cannot be restored
+      } finally {
+        if (active) {
+          setCheckingAdminAuth(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (adminUser) {
       loadSectionData(section);
     }
   }, [adminUser, section, depositStatusFilter]);
 
   if (!adminUser) {
+    if (checkingAdminAuth) {
+      return (
+        <div className="py-16 flex items-center justify-center">
+          <div className="text-center space-y-2">
+            <div className="w-7 h-7 rounded-full border-2 border-blue-500 border-t-transparent animate-spin mx-auto" />
+            <p className="text-xs font-medium text-slate-400">Verifying administrator session...</p>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="py-6">
         <AdminAuthGate
@@ -265,6 +318,7 @@ export const AdminPortal: React.FC<{ onPublicConfigChanged: () => void }> = ({
           <button
             type="button"
             onClick={() => {
+              void api.admin.logout().catch(() => {});
               setAdminToken(null);
               setAdminUser(null);
             }}

@@ -40,14 +40,25 @@ function getAllowedCorsOrigins(): Set<string> {
   return origins;
 }
 
-function isOriginAllowed(
+export function isOriginAllowedForRequest(
   origin: string,
-  allowedOrigins: Set<string>,
-  allowAnyOrigin: boolean
+  req: express.Request,
+  allowedOrigins: Set<string>
 ): boolean {
   if (!origin) return false;
-  if (allowAnyOrigin || allowedOrigins.has(origin)) return true;
-  return VERCEL_PREVIEW_ORIGIN_RE.test(origin);
+  if (allowedOrigins.has(origin) || VERCEL_PREVIEW_ORIGIN_RE.test(origin)) {
+    return true;
+  }
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const host = forwardedHost || String(req.headers.host || '').trim();
+  if (host) {
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = xfProto || (req.secure ? 'https' : 'http');
+    if (origin === `${proto}://${host}` || origin === `https://${host}` || origin === `http://${host}`) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createApiApp() {
@@ -58,7 +69,7 @@ export function createApiApp() {
     (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 16)
   ) {
     console.warn(
-      '[TRADERX BD] WARNING: SESSION_SECRET is not set (min 16 chars). Tokens will invalidate on restart or across serverless instances.'
+      '[TRADERX BD] WARNING: SESSION_SECRET is not set (min 16 chars). Access tokens will re-mint from persistent DB sessions on restart.'
     );
   }
 
@@ -67,18 +78,21 @@ export function createApiApp() {
   app.use(express.json({ limit: '5mb' }));
 
   const allowedOrigins = getAllowedCorsOrigins();
-  const allowAnyOrigin = allowedOrigins.has('*');
 
   app.use((req, res, next) => {
     const origin =
       typeof req.headers.origin === 'string'
         ? req.headers.origin.trim().replace(/\/+$/, '')
         : '';
-    if (isOriginAllowed(origin, allowedOrigins, allowAnyOrigin)) {
-      res.setHeader('Access-Control-Allow-Origin', allowAnyOrigin ? '*' : origin);
+    if (isOriginAllowedForRequest(origin, req, allowedOrigins)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Accept');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,Authorization,Accept,X-Requested-With'
+      );
       res.setHeader('Access-Control-Max-Age', '86400');
     }
     if (req.method === 'OPTIONS') {

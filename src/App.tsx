@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Award, HelpCircle, Home, Lock, MessageSquare, ShieldCheck, User } from 'lucide-react';
-import { api, formatBDT, getUserToken, getWebSocketUrl, setUserToken } from './api';
+import {
+  api,
+  formatBDT,
+  getUserToken,
+  getWebSocketUrl,
+  setOnUserAuthInvalidated,
+  setUserToken,
+} from './api';
 import {
   aggregateCandlesByInterval,
   DEFAULT_CANDLE_TIMEFRAME,
@@ -66,7 +73,7 @@ export default function App() {
   const [candlesByKey, setCandlesByKey] = useState<Record<string, CandleSeriesState>>({});
   const [userSession, setUserSession] = useState<UserSessionData | null>(null);
   const [walletMode, setWalletMode] = useState<'DEMO' | 'REAL'>('DEMO');
-  const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getUserToken()));
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(true);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
 
@@ -113,35 +120,47 @@ export default function App() {
     }
   }, [selectedSymbol]);
 
-  const fetchUserSession = useCallback(async () => {
-    if (!getUserToken()) {
-      setUserSession(null);
-      setNotifications([]);
-      setSupportTickets([]);
-      return;
-    }
-    try {
-      const [me, notif, sup] = await Promise.all([
-        api.user.me(),
-        api.user.getNotifications(),
-        api.user.getSupportTickets(),
-      ]);
-      setUserSession(me);
-      setNotifications(notif.notifications);
-      setSupportTickets(sup.tickets);
-    } catch {
-      setUserToken(null);
-      setUserSession(null);
-    }
-  }, []);
-
-  const handleLogout = useCallback(() => {
+  const invalidateLocalSession = useCallback(() => {
     setUserToken(null);
     setUserSession(null);
     setNotifications([]);
     setSupportTickets([]);
+  }, []);
+
+  const fetchUserSession = useCallback(async () => {
+    if (!getUserToken()) {
+      const refreshed = await api.user.refreshSession();
+      if (!refreshed.authenticated) {
+        if (!refreshed.transientError) {
+          invalidateLocalSession();
+        }
+        return false;
+      }
+    }
+    try {
+      const me = await api.user.me();
+      setUserSession(me);
+      const [notifRes, supRes] = await Promise.all([
+        api.user.getNotifications().catch(() => null),
+        api.user.getSupportTickets().catch(() => null),
+      ]);
+      if (notifRes) setNotifications(notifRes.notifications);
+      if (supRes) setSupportTickets(supRes.tickets);
+      return true;
+    } catch (err: unknown) {
+      const apiErr = err as Error & { status?: number };
+      if (apiErr?.status === 401 || apiErr?.status === 403) {
+        invalidateLocalSession();
+      }
+      return false;
+    }
+  }, [invalidateLocalSession]);
+
+  const handleLogout = useCallback(() => {
+    void api.user.logout().catch(() => {});
+    invalidateLocalSession();
     navigateTab('HOME');
-  }, [navigateTab]);
+  }, [invalidateLocalSession, navigateTab]);
 
   const fetchCandlesForSymbol = useCallback(async (sym: string, tf: CandleTimeframe) => {
     const key = `${sym}:${tf}`;
@@ -197,11 +216,27 @@ export default function App() {
     }
   }, []);
 
-  // Initial load: fetch public config and restore existing session token if present (no auto-demo bypass)
+  useEffect(() => {
+    setOnUserAuthInvalidated(() => {
+      invalidateLocalSession();
+    });
+    return () => setOnUserAuthInvalidated(null);
+  }, [invalidateLocalSession]);
+
+  // Initial load: fetch public config and restore persistent HttpOnly session cookie if present
   useEffect(() => {
     let active = true;
     (async () => {
       await fetchPublicConfig();
+      if (!getUserToken()) {
+        let refreshResult = await api.user.refreshSession();
+        if (!refreshResult.authenticated && refreshResult.transientError) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          if (active) {
+            refreshResult = await api.user.refreshSession();
+          }
+        }
+      }
       if (getUserToken()) {
         await fetchUserSession();
       }
@@ -525,7 +560,7 @@ export default function App() {
             walletMode={walletMode}
             onChangeWalletMode={setWalletMode}
             serverTimeOffsetSec={serverTimeOffsetSec}
-            onRequireAuth={handleLogout}
+            onRequireAuth={invalidateLocalSession}
             onRefreshUser={fetchUserSession}
             candlesByKey={candlesByKey}
             selectedSymbol={selectedSymbol}
@@ -542,7 +577,7 @@ export default function App() {
             limits={config.limits}
             compliance={config.compliance}
             userSession={userSession}
-            onRequireAuth={handleLogout}
+            onRequireAuth={invalidateLocalSession}
             onRefreshUser={fetchUserSession}
             onNavigateHome={() => navigateTab('HOME')}
           />
@@ -554,7 +589,7 @@ export default function App() {
             paymentMethods={config.paymentMethods}
             limits={config.limits}
             compliance={config.compliance}
-            onRequireAuth={handleLogout}
+            onRequireAuth={invalidateLocalSession}
             onRefreshUser={fetchUserSession}
             onNavigateProfile={() => navigateTab('PROFILE')}
           />
@@ -564,7 +599,7 @@ export default function App() {
           <ProfilePage
             userSession={userSession}
             compliance={config.compliance}
-            onRequireAuth={handleLogout}
+            onRequireAuth={invalidateLocalSession}
             onRefreshUser={fetchUserSession}
             onLogout={handleLogout}
             onNavigateHome={() => navigateTab('HOME')}
@@ -575,11 +610,11 @@ export default function App() {
         )}
 
         {activeTab === 'SUPPORT' && (
-          <SupportPage userSession={userSession} onRequireAuth={handleLogout} />
+          <SupportPage userSession={userSession} onRequireAuth={invalidateLocalSession} />
         )}
 
         {activeTab === 'REWARDS' && (
-          <RewardsPage userSession={userSession} onRequireAuth={handleLogout} />
+          <RewardsPage userSession={userSession} onRequireAuth={invalidateLocalSession} />
         )}
 
         {activeTab === 'MESSAGES' && (

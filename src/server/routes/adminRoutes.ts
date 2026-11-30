@@ -6,15 +6,27 @@ import {
   verifyPasswordSync,
 } from '../db.ts';
 import {
+  ADMIN_ACCESS_TTL_MS,
+  ADMIN_SESSION_COOKIE,
+  ADMIN_SESSION_TTL_SEC,
   type AuthedRequest,
+  clearSessionCookie,
+  createAdminSession,
   generateTotpQrDataUrl,
   generateTotpSecret,
   logAdminAudit,
   parseAccountPermissions,
+  parseCookies,
   requireAdmin,
   requireSuperAdmin,
+  revokeAdminSessionByToken,
+  revokeAllAdminSessions,
+  revokeAllUserSessions,
+  setSessionCookie,
   signToken,
   timingSafeEqualStrings,
+  validateAndRefreshAdminSession,
+  verifyCookieMutationOrigin,
   verifySuperAdminPassword,
   verifyTotpCode,
 } from '../auth.ts';
@@ -134,12 +146,16 @@ adminRouter.post('/auth/bootstrap', (req, res) => {
     req.ip
   );
 
+  const sessionToken = createAdminSession(adminId, 1, req);
+  setSessionCookie(res, req, ADMIN_SESSION_COOKIE, sessionToken, ADMIN_SESSION_TTL_SEC);
+
   const token = signToken({
     kind: 'admin',
     adminId,
     username: cleanUsername,
     roleName: superRole.name,
-    exp: Date.now() + 2 * 60 * 60 * 1000,
+    tv: 1,
+    exp: Date.now() + ADMIN_ACCESS_TTL_MS,
   });
 
   res.status(201).json({
@@ -185,12 +201,16 @@ adminRouter.post('/auth/login', (req, res) => {
     logAdminAudit(adminId, cleanUsername, 'ADMIN_INITIALIZED', 'admin_users', adminId, { via: 'env_password_login' }, req.ip);
     logAdminAudit(adminId, cleanUsername, 'ADMIN_LOGIN_SUCCESS', 'auth', adminId, {}, req.ip);
 
+    const sessionToken = createAdminSession(adminId, 1, req);
+    setSessionCookie(res, req, ADMIN_SESSION_COOKIE, sessionToken, ADMIN_SESSION_TTL_SEC);
+
     const token = signToken({
       kind: 'admin',
       adminId,
       username: cleanUsername,
       roleName: superRole.name,
-      exp: Date.now() + 2 * 60 * 60 * 1000,
+      tv: 1,
+      exp: Date.now() + ADMIN_ACCESS_TTL_MS,
     });
 
     res.json({
@@ -225,6 +245,7 @@ adminRouter.post('/auth/login', (req, res) => {
         is_active: number;
         failed_attempts: number;
         locked_until: string | null;
+        token_version: number;
       }
     | undefined;
 
@@ -311,12 +332,17 @@ adminRouter.post('/auth/login', (req, res) => {
 
   logAdminAudit(admin.id, admin.username, 'ADMIN_LOGIN_SUCCESS', 'auth', admin.id, {}, req.ip);
 
+  const adminTv = admin.token_version || 1;
+  const sessionToken = createAdminSession(admin.id, adminTv, req);
+  setSessionCookie(res, req, ADMIN_SESSION_COOKIE, sessionToken, ADMIN_SESSION_TTL_SEC);
+
   const token = signToken({
     kind: 'admin',
     adminId: admin.id,
     username: admin.username,
     roleName: admin.role_name,
-    exp: Date.now() + 2 * 60 * 60 * 1000,
+    tv: adminTv,
+    exp: Date.now() + ADMIN_ACCESS_TTL_MS,
   });
 
   res.json({
@@ -329,6 +355,44 @@ adminRouter.post('/auth/login', (req, res) => {
       totpEnabled: Boolean(admin.totp_enabled),
     },
   });
+});
+
+adminRouter.post('/auth/refresh', (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ authenticated: false, error: 'Cross-site request origin not permitted.' });
+    return;
+  }
+
+  const rawCookie = parseCookies(req)[ADMIN_SESSION_COOKIE];
+  if (!rawCookie) {
+    res.status(401).json({ authenticated: false, error: 'No active administrator session cookie.' });
+    return;
+  }
+
+  const result = validateAndRefreshAdminSession(rawCookie);
+  if (!result.ok) {
+    clearSessionCookie(res, req, ADMIN_SESSION_COOKIE);
+    res.status(result.status).json({ authenticated: false, error: result.error });
+    return;
+  }
+
+  setSessionCookie(res, req, ADMIN_SESSION_COOKIE, rawCookie, ADMIN_SESSION_TTL_SEC);
+  res.json({
+    authenticated: true,
+    token: result.token,
+    admin: result.admin,
+  });
+});
+
+adminRouter.post('/auth/logout', (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ error: 'Cross-site request origin not permitted.' });
+    return;
+  }
+  const rawCookie = parseCookies(req)[ADMIN_SESSION_COOKIE];
+  revokeAdminSessionByToken(rawCookie);
+  clearSessionCookie(res, req, ADMIN_SESSION_COOKIE);
+  res.json({ ok: true });
 });
 
 adminRouter.get('/auth/me', requireAdmin(), (req: AuthedRequest, res) => {
@@ -378,9 +442,26 @@ adminRouter.post('/security/password', requireAdmin(), (req: AuthedRequest, res)
     return;
   }
   const newHash = hashPasswordSync(newPassword);
-  db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').run(newHash, req.admin!.id);
+  db.prepare(
+    'UPDATE admin_users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?'
+  ).run(newHash, req.admin!.id);
+  revokeAllAdminSessions(req.admin!.id);
+  const updatedRow = db
+    .prepare('SELECT token_version FROM admin_users WHERE id = ?')
+    .get(req.admin!.id) as { token_version: number };
+  const nextTv = updatedRow?.token_version || 1;
+  const freshSession = createAdminSession(req.admin!.id, nextTv, req);
+  setSessionCookie(res, req, ADMIN_SESSION_COOKIE, freshSession, ADMIN_SESSION_TTL_SEC);
+  const freshToken = signToken({
+    kind: 'admin',
+    adminId: req.admin!.id,
+    username: req.admin!.username,
+    roleName: req.admin!.roleName,
+    tv: nextTv,
+    exp: Date.now() + ADMIN_ACCESS_TTL_MS,
+  });
   logAdminAudit(req.admin!.id, req.admin!.username, 'CHANGE_PASSWORD', 'admin_users', req.admin!.id, {}, req.ip);
-  res.json({ ok: true });
+  res.json({ ok: true, token: freshToken });
 });
 
 adminRouter.get('/security/admins', requireSuperAdmin(), (_req, res) => {
@@ -453,7 +534,12 @@ adminRouter.patch('/security/admins/:id/toggle', requireSuperAdmin(), (req: Auth
     return;
   }
   const nextActive = target.is_active ? 0 : 1;
-  db.prepare('UPDATE admin_users SET is_active = ? WHERE id = ?').run(nextActive, targetId);
+  db.prepare(
+    'UPDATE admin_users SET is_active = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?'
+  ).run(nextActive, targetId);
+  if (!nextActive) {
+    revokeAllAdminSessions(targetId);
+  }
   logAdminAudit(
     req.admin!.id,
     req.admin!.username,
@@ -730,6 +816,10 @@ adminRouter.patch('/users/:id/status', requireSuperAdmin(), (req: AuthedRequest,
       `).run(nextStatus, cleanReason, req.admin!.id, nextRestricted, userId);
 
       db.prepare('DELETE FROM super_admin_status_gates WHERE user_id = ?').run(userId);
+
+      if (nextStatus !== 'ACTIVE' || nextRestricted === 1) {
+        revokeAllUserSessions(userId);
+      }
 
       db.prepare(`
         INSERT INTO account_status_audit_logs (

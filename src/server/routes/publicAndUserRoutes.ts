@@ -10,12 +10,23 @@ import {
 } from '../db.ts';
 import {
   type AuthedRequest,
+  USER_ACCESS_TTL_MS,
+  USER_SESSION_COOKIE,
+  USER_SESSION_TTL_SEC,
   checkAuthRateLimit,
+  clearSessionCookie,
+  createUserSession,
   formatAccountBlockedMessage,
   hashResetToken,
   logAdminAudit,
+  parseCookies,
   requireUser,
+  revokeAllUserSessions,
+  revokeUserSessionByToken,
+  setSessionCookie,
   signToken,
+  validateAndRefreshUserSession,
+  verifyCookieMutationOrigin,
 } from '../auth.ts';
 import {
   getMissingEmailConfigKeys,
@@ -233,12 +244,15 @@ publicAndUserRouter.post('/auth/register', (req, res) => {
     return;
   }
 
+  const sessionToken = createUserSession(userId, 1, req);
+  setSessionCookie(res, req, USER_SESSION_COOKIE, sessionToken, USER_SESSION_TTL_SEC);
+
   const token = signToken({
     kind: 'user',
     userId,
     username: cleanUsername,
     tv: 1,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
+    exp: Date.now() + USER_ACCESS_TTL_MS,
   });
 
   res.status(201).json({ token, userId, username: cleanUsername });
@@ -296,19 +310,22 @@ publicAndUserRouter.post('/auth/login', (req, res) => {
 
   db.prepare('UPDATE users SET last_login_at = datetime(\'now\') WHERE id = ?').run(user.id);
 
+  const sessionToken = createUserSession(user.id, user.token_version, req);
+  setSessionCookie(res, req, USER_SESSION_COOKIE, sessionToken, USER_SESSION_TTL_SEC);
+
   const token = signToken({
     kind: 'user',
     userId: user.id,
     username: user.username,
     tv: user.token_version,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
+    exp: Date.now() + USER_ACCESS_TTL_MS,
   });
 
   res.json({ token, userId: user.id, username: user.username });
 });
 
 // Dedicated sandbox demo session for immediate evaluation of `trader123`
-publicAndUserRouter.post('/auth/demo-session', (_req, res) => {
+publicAndUserRouter.post('/auth/demo-session', (req, res) => {
   const demoUser = db
     .prepare(
       'SELECT id, username, status, status_reason, is_permanently_restricted, token_version FROM users WHERE username = ? AND is_demo_sandbox = 1'
@@ -341,15 +358,80 @@ publicAndUserRouter.post('/auth/demo-session', (_req, res) => {
   }
 
   db.prepare('UPDATE users SET last_login_at = datetime(\'now\') WHERE id = ?').run(demoUser.id);
+  const sessionToken = createUserSession(demoUser.id, demoUser.token_version, req);
+  setSessionCookie(res, req, USER_SESSION_COOKIE, sessionToken, USER_SESSION_TTL_SEC);
+
   const token = signToken({
     kind: 'user',
     userId: demoUser.id,
     username: demoUser.username,
     tv: demoUser.token_version,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
+    exp: Date.now() + USER_ACCESS_TTL_MS,
   });
 
   res.json({ token, userId: demoUser.id, username: demoUser.username });
+});
+
+publicAndUserRouter.get('/auth/session', (req, res) => {
+  const rawCookie = parseCookies(req)[USER_SESSION_COOKIE];
+  if (!rawCookie) {
+    res.json({ authenticated: false });
+    return;
+  }
+  const result = validateAndRefreshUserSession(rawCookie);
+  if (!result.ok) {
+    res.json({ authenticated: false });
+    return;
+  }
+  res.json({
+    authenticated: true,
+    userId: result.userId,
+    username: result.username,
+    role: result.role,
+  });
+});
+
+publicAndUserRouter.post('/auth/refresh', (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ authenticated: false, error: 'Cross-site request origin not permitted.' });
+    return;
+  }
+
+  const rawCookie = parseCookies(req)[USER_SESSION_COOKIE];
+  if (!rawCookie) {
+    res.status(401).json({ authenticated: false, error: 'No active session cookie.' });
+    return;
+  }
+
+  const result = validateAndRefreshUserSession(rawCookie);
+  if (!result.ok) {
+    clearSessionCookie(res, req, USER_SESSION_COOKIE);
+    res.status(result.status).json({ authenticated: false, error: result.error });
+    return;
+  }
+
+  setSessionCookie(res, req, USER_SESSION_COOKIE, rawCookie, USER_SESSION_TTL_SEC);
+  res.json({
+    authenticated: true,
+    token: result.token,
+    userId: result.userId,
+    username: result.username,
+    email: result.email,
+    accountUid: result.accountUid,
+    role: result.role,
+    isDemoSandbox: result.isDemoSandbox,
+  });
+});
+
+publicAndUserRouter.post('/auth/logout', (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    res.status(403).json({ error: 'Cross-site request origin not permitted.' });
+    return;
+  }
+  const rawCookie = parseCookies(req)[USER_SESSION_COOKIE];
+  revokeUserSessionByToken(rawCookie);
+  clearSessionCookie(res, req, USER_SESSION_COOKIE);
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -610,6 +692,8 @@ publicAndUserRouter.post('/auth/reset-password', (req, res) => {
       db.prepare(
         'UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?'
       ).run(nextHash, row.user_id);
+
+      revokeAllUserSessions(row.user_id);
 
       db.prepare(
         `INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
@@ -996,6 +1080,8 @@ publicAndUserRouter.post('/user/delete-account', requireUser, (req: AuthedReques
     });
 
     deleteTx();
+    revokeAllUserSessions(userId);
+    clearSessionCookie(res, req, USER_SESSION_COOKIE);
   } catch (err: unknown) {
     const code = err instanceof Error ? err.message : '';
     if (code === 'INVALID_PASSWORD') {
