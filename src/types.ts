@@ -4,6 +4,7 @@ export type { CandleTimeframe };
 export interface PlatformLimits {
   minDeposit: number;
   maxDeposit: number;
+  minWithdrawal: number;
   minTrade: number;
   maxTrade: number;
   demoStartingBalance: number;

@@ -255,6 +255,12 @@ export default function App() {
     }
   }, [isAuthenticated, selectedSymbol, selectedTimeframe, fetchCandlesForSymbol]);
 
+  useEffect(() => {
+    if (activeTab === 'DEPOSIT' || activeTab === 'WITHDRAW') {
+      void fetchPublicConfig();
+    }
+  }, [activeTab, fetchPublicConfig]);
+
   // Real-time WebSocket stream with automatic HTTP polling fallback if WS is unavailable
   useEffect(() => {
     if (!isAuthenticated) return;

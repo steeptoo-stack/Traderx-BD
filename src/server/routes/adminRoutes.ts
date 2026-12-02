@@ -1678,7 +1678,7 @@ adminRouter.post(
         accountValue.trim(),
         typeof channelType === 'string' ? channelType : 'PERSONAL_UNVERIFIED',
         typeof instructions === 'string' ? instructions.trim() : '',
-        Number(minDeposit) || 500,
+        Number(minDeposit) || 200,
         Number(maxDeposit) || 50000
       );
 
@@ -3161,7 +3161,16 @@ adminRouter.get(
   '/settings',
   requireAdmin('*'),
   asyncHandler(async (_req, res) => {
-    const settings = await getAllSettings();
+    const rawSettings = await getAllSettings();
+    const settings: Record<string, string> = {
+      min_deposit: '200',
+      max_deposit: '50000',
+      min_withdrawal: '300',
+      min_trade: '30',
+      max_trade: '3000',
+      demo_starting_balance: '10000',
+      ...rawSettings,
+    };
     const assets = await db.all('SELECT * FROM assets ORDER BY id ASC');
     res.json({ settings, assets });
   })
@@ -3177,15 +3186,29 @@ adminRouter.put(
       return;
     }
 
-    const merged = { ...(await getAllSettings()), ...updates };
+    const merged: Record<string, string> = {
+      min_deposit: '200',
+      max_deposit: '50000',
+      min_withdrawal: '300',
+      min_trade: '30',
+      max_trade: '3000',
+      demo_starting_balance: '10000',
+      ...(await getAllSettings()),
+      ...updates,
+    };
     const minDeposit = Number(merged.min_deposit);
     const maxDeposit = Number(merged.max_deposit);
+    const minWithdrawal = Number(merged.min_withdrawal);
     const minTrade = Number(merged.min_trade);
     const maxTrade = Number(merged.max_trade);
     const demoStart = Number(merged.demo_starting_balance);
 
     if (!Number.isFinite(minDeposit) || !Number.isFinite(maxDeposit) || minDeposit < 10 || minDeposit >= maxDeposit) {
       res.status(400).json({ error: 'Minimum deposit must be >= ৳10 and strictly less than Maximum deposit.' });
+      return;
+    }
+    if (!Number.isFinite(minWithdrawal) || minWithdrawal < 10) {
+      res.status(400).json({ error: 'Minimum withdrawal must be a valid amount >= ৳10.' });
       return;
     }
     if (!Number.isFinite(minTrade) || !Number.isFinite(maxTrade) || minTrade < 1 || minTrade >= maxTrade) {
@@ -3217,9 +3240,19 @@ adminRouter.put(
       }
     }
 
+    const numericKeys = new Set([
+      'min_deposit',
+      'max_deposit',
+      'min_withdrawal',
+      'min_trade',
+      'max_trade',
+      'demo_starting_balance',
+    ]);
+
     const allowedKeys = new Set([
       'min_deposit',
       'max_deposit',
+      'min_withdrawal',
       'min_trade',
       'max_trade',
       'demo_starting_balance',
@@ -3246,7 +3279,10 @@ adminRouter.put(
       `;
       for (const [k, v] of Object.entries(updates)) {
         if (allowedKeys.has(k)) {
-          await tx.run(sql, k, String(v), req.admin!.id);
+          const normalized = numericKeys.has(k)
+            ? String(Number(Number(v).toFixed(2)))
+            : String(v);
+          await tx.run(sql, k, normalized, req.admin!.id);
         }
       }
       await logAdminAudit(
@@ -3261,7 +3297,17 @@ adminRouter.put(
       );
     });
 
-    res.json({ ok: true, settings: await getAllSettings() });
+    const savedSettings = {
+      min_deposit: '200',
+      max_deposit: '50000',
+      min_withdrawal: '300',
+      min_trade: '30',
+      max_trade: '3000',
+      demo_starting_balance: '10000',
+      ...(await getAllSettings()),
+    };
+
+    res.json({ ok: true, settings: savedSettings });
   })
 );
 

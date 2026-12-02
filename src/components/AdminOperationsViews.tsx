@@ -1913,41 +1913,180 @@ export const AdminSettingsView: React.FC<{
   };
 
   if (mode === 'DEPOSIT_LIMITS') {
+    const activeMinDeposit = Number(settings.min_deposit || 200);
+    const activeMaxDeposit = Number(settings.max_deposit || 50000);
+    const activeMinWithdrawal = Number(settings.min_withdrawal || 300);
+
+    const minDepositInput = form.min_deposit ?? '200';
+    const maxDepositInput = form.max_deposit ?? '50000';
+    const minWithdrawalInput = form.min_withdrawal ?? '300';
+
+    const validateAndSave = async (keys: Array<'min_deposit' | 'max_deposit' | 'min_withdrawal'>) => {
+      setMsg(null);
+      setErr(null);
+
+      if (keys.includes('min_deposit') || keys.includes('max_deposit')) {
+        const minD = Number(minDepositInput);
+        const maxD = Number(maxDepositInput);
+        if (!Number.isFinite(minD) || !Number.isFinite(maxD) || minD < 10 || minD >= maxD) {
+          setErr('Minimum Deposit must be >= ৳10 and strictly less than Maximum Deposit.');
+          return;
+        }
+      }
+      if (keys.includes('min_withdrawal')) {
+        const minW = Number(minWithdrawalInput);
+        if (!Number.isFinite(minW) || minW < 10) {
+          setErr('Minimum Withdrawal must be a valid amount >= ৳10.');
+          return;
+        }
+      }
+
+      const payload: Record<string, string> = {};
+      if (keys.includes('min_deposit')) payload.min_deposit = String(Number(minDepositInput));
+      if (keys.includes('max_deposit')) payload.max_deposit = String(Number(maxDepositInput));
+      if (keys.includes('min_withdrawal')) payload.min_withdrawal = String(Number(minWithdrawalInput));
+
+      try {
+        await api.admin.updateSettings(payload);
+        setMsg('Limits saved permanently and enforced immediately across Deposit, Withdrawal, and backend APIs.');
+        onRefresh();
+      } catch (e: unknown) {
+        setErr(e instanceof Error ? e.message : 'Failed to save limit settings.');
+      }
+    };
+
     return (
-      <div className="bg-[#111827] border border-slate-800/80 rounded-lg p-5 max-w-xl space-y-4">
-        <h2 className="text-lg font-display font-bold text-slate-100">Deposit Limits</h2>
-        <p className="text-xs text-slate-400">
-          Enforced on the Deposit page and backend validation (default: ৳500 – ৳50,000).
-        </p>
-        <div className="grid grid-cols-2 gap-4">
+      <div className="bg-[#111827] border border-slate-800/80 rounded-lg p-5 max-w-2xl space-y-5">
+        <div>
+          <h2 className="text-lg font-display font-bold text-slate-100">
+            Deposit &amp; Withdrawal Limits
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Configure Minimum Deposit (default: ৳200), Maximum Deposit (default: ৳50,000), and Minimum Withdrawal (default: ৳300) independently.
+          </p>
+        </div>
+
+        {/* Currently Active Saved Limits */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[#0A0E17] border border-slate-800 rounded-lg p-3.5">
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Minimum Deposit (৳)</label>
-            <input
-              type="number"
-              value={form.min_deposit || '500'}
-              onChange={(e) => setForm({ ...form, min_deposit: e.target.value })}
-              className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
-            />
+            <div className="text-[11px] text-slate-400">Active Min Deposit</div>
+            <div className="text-base font-mono font-bold tabular-nums text-blue-400 mt-0.5">
+              ৳{activeMinDeposit.toLocaleString('en-BD')}
+            </div>
           </div>
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Maximum Deposit (৳)</label>
-            <input
-              type="number"
-              value={form.max_deposit || '50000'}
-              onChange={(e) => setForm({ ...form, max_deposit: e.target.value })}
-              className="w-full bg-[#0A0E17] border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
-            />
+            <div className="text-[11px] text-slate-400">Active Max Deposit</div>
+            <div className="text-base font-mono font-bold tabular-nums text-slate-200 mt-0.5">
+              ৳{activeMaxDeposit.toLocaleString('en-BD')}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-400">Active Min Withdrawal</div>
+            <div className="text-base font-mono font-bold tabular-nums text-emerald-400 mt-0.5">
+              ৳{activeMinWithdrawal.toLocaleString('en-BD')}
+            </div>
           </div>
         </div>
+
+        {/* Independent Deposit Limits */}
+        <div className="border border-slate-800/80 rounded-lg p-4 space-y-3 bg-[#0D1320]">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Deposit Limits (BDT)
+            </h3>
+            <span className="text-[11px] text-slate-500">Default Min: ৳200</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="admin-min-deposit" className="block text-xs text-slate-300 mb-1">
+                Minimum Deposit Amount (BDT)
+              </label>
+              <input
+                id="admin-min-deposit"
+                type="number"
+                min={10}
+                value={minDepositInput}
+                onChange={(e) => {
+                  setForm({ ...form, min_deposit: e.target.value });
+                  setMsg(null);
+                  setErr(null);
+                }}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="admin-max-deposit" className="block text-xs text-slate-300 mb-1">
+                Maximum Deposit Amount (BDT)
+              </label>
+              <input
+                id="admin-max-deposit"
+                type="number"
+                min={20}
+                value={maxDepositInput}
+                onChange={(e) => {
+                  setForm({ ...form, max_deposit: e.target.value });
+                  setMsg(null);
+                  setErr(null);
+                }}
+                className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => validateAndSave(['min_deposit', 'max_deposit'])}
+            className="px-4 py-2 min-h-[38px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+          >
+            Save Deposit Limits
+          </button>
+        </div>
+
+        {/* Independent Withdrawal Limit */}
+        <div className="border border-slate-800/80 rounded-lg p-4 space-y-3 bg-[#0D1320]">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Withdrawal Limit (BDT)
+            </h3>
+            <span className="text-[11px] text-slate-500">Default Min: ৳300</span>
+          </div>
+          <div className="max-w-xs">
+            <label htmlFor="admin-min-withdrawal" className="block text-xs text-slate-300 mb-1">
+              Minimum Withdrawal Amount (BDT)
+            </label>
+            <input
+              id="admin-min-withdrawal"
+              type="number"
+              min={10}
+              value={minWithdrawalInput}
+              onChange={(e) => {
+                setForm({ ...form, min_withdrawal: e.target.value });
+                setMsg(null);
+                setErr(null);
+              }}
+              className="w-full min-h-[42px] bg-[#0A0E17] border border-slate-700 focus:border-blue-500 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-100 outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => validateAndSave(['min_withdrawal'])}
+            className="px-4 py-2 min-h-[38px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+          >
+            Save Withdrawal Limit
+          </button>
+        </div>
+
         {err && <p className="text-xs text-rose-400">{err}</p>}
         {msg && <p className="text-xs text-emerald-400">{msg}</p>}
-        <button
-          type="button"
-          onClick={() => handleSave(['min_deposit', 'max_deposit'])}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
-        >
-          Update Deposit Limits
-        </button>
+
+        <div className="pt-1">
+          <button
+            type="button"
+            onClick={() => validateAndSave(['min_deposit', 'max_deposit', 'min_withdrawal'])}
+            className="px-5 py-2.5 min-h-[42px] rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
+          >
+            Save All Deposit &amp; Withdrawal Limits
+          </button>
+        </div>
       </div>
     );
   }

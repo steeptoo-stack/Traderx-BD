@@ -29,7 +29,7 @@ interface DepositPageProps {
 
 type DepositStep = 'AMOUNT' | 'METHOD' | 'INSTRUCTIONS' | 'CONFIRMATION';
 
-const PRESET_AMOUNTS = [500, 1000, 2000, 5000, 10000];
+const PRESET_AMOUNTS = [200, 500, 1000, 2000, 5000, 10000];
 
 export const DepositPage: React.FC<DepositPageProps> = ({
   paymentMethods,
@@ -40,9 +40,18 @@ export const DepositPage: React.FC<DepositPageProps> = ({
   onRefreshUser,
   onNavigateHome,
 }) => {
+  const minDepositLimit = limits.minDeposit > 0 ? limits.minDeposit : 200;
+  const maxDepositLimit = limits.maxDeposit > minDepositLimit ? limits.maxDeposit : 50000;
   const [step, setStep] = useState<DepositStep>('AMOUNT');
-  const [amountInput, setAmountInput] = useState<string>(String(Math.max(500, limits.minDeposit)));
+  const [amountInput, setAmountInput] = useState<string>(String(minDepositLimit));
+  const [amountTouched, setAmountTouched] = useState(false);
   const [selectedMethodId, setSelectedMethodId] = useState<number>(0);
+
+  useEffect(() => {
+    if (!amountTouched) {
+      setAmountInput(String(minDepositLimit));
+    }
+  }, [minDepositLimit, amountTouched]);
 
   const [senderAccount, setSenderAccount] = useState('');
   const [transactionId, setTransactionId] = useState('');
@@ -91,8 +100,22 @@ export const DepositPage: React.FC<DepositPageProps> = ({
   const parsedAmount = Number(amountInput);
   const amountValid =
     Number.isFinite(parsedAmount) &&
-    parsedAmount >= limits.minDeposit &&
-    parsedAmount <= limits.maxDeposit;
+    parsedAmount > 0 &&
+    parsedAmount >= minDepositLimit &&
+    parsedAmount <= maxDepositLimit;
+
+  const getAmountValidationMessage = () => {
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return `Please enter a valid deposit amount. Minimum deposit amount is ${formatBDT(minDepositLimit)}.`;
+    }
+    if (parsedAmount < minDepositLimit) {
+      return `Minimum deposit amount is ${formatBDT(minDepositLimit)}. Deposit amount must be between ${formatBDT(minDepositLimit)} and ${formatBDT(maxDepositLimit)}.`;
+    }
+    if (parsedAmount > maxDepositLimit) {
+      return `Maximum deposit amount is ${formatBDT(maxDepositLimit)}. Deposit amount must be between ${formatBDT(minDepositLimit)} and ${formatBDT(maxDepositLimit)}.`;
+    }
+    return null;
+  };
 
   const handleCopy = async (method: PaymentMethod) => {
     try {
@@ -133,11 +156,7 @@ export const DepositPage: React.FC<DepositPageProps> = ({
   const handleContinueFromAmount = () => {
     setErrorMsg(null);
     if (!amountValid) {
-      setErrorMsg(
-        `Deposit amount must be between ${formatBDT(limits.minDeposit)} and ${formatBDT(
-          limits.maxDeposit
-        )}.`
-      );
+      setErrorMsg(getAmountValidationMessage());
       return;
     }
     setStep('METHOD');
@@ -181,11 +200,7 @@ export const DepositPage: React.FC<DepositPageProps> = ({
       return;
     }
     if (!amountValid) {
-      setErrorMsg(
-        `Deposit amount must be between ${formatBDT(limits.minDeposit)} and ${formatBDT(
-          limits.maxDeposit
-        )}.`
-      );
+      setErrorMsg(getAmountValidationMessage());
       return;
     }
     if (senderAccount.trim().length < 4) {
@@ -314,18 +329,19 @@ export const DepositPage: React.FC<DepositPageProps> = ({
               Select Deposit Amount
             </h2>
             <span className="text-xs font-mono text-slate-400">
-              {formatBDT(limits.minDeposit)} – {formatBDT(limits.maxDeposit)}
+              {formatBDT(minDepositLimit)} – {formatBDT(maxDepositLimit)}
             </span>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
             {PRESET_AMOUNTS.filter(
-              (v) => v >= limits.minDeposit && v <= limits.maxDeposit
+              (v) => v >= minDepositLimit && v <= maxDepositLimit
             ).map((preset) => (
               <button
                 key={preset}
                 type="button"
                 onClick={() => {
+                  setAmountTouched(true);
                   setAmountInput(String(preset));
                   setErrorMsg(null);
                 }}
@@ -351,11 +367,12 @@ export const DepositPage: React.FC<DepositPageProps> = ({
               <input
                 id="custom-deposit-amount"
                 type="number"
-                min={limits.minDeposit}
-                max={limits.maxDeposit}
+                min={minDepositLimit}
+                max={maxDepositLimit}
                 step="50"
                 value={amountInput}
                 onChange={(e) => {
+                  setAmountTouched(true);
                   setAmountInput(e.target.value);
                   setErrorMsg(null);
                 }}
@@ -364,8 +381,7 @@ export const DepositPage: React.FC<DepositPageProps> = ({
             </div>
             {!amountValid && amountInput !== '' && (
               <p className="mt-1.5 text-xs text-rose-400">
-                Amount must be between {formatBDT(limits.minDeposit)} and{' '}
-                {formatBDT(limits.maxDeposit)}.
+                {getAmountValidationMessage()}
               </p>
             )}
           </div>

@@ -520,7 +520,7 @@ export async function initPostgresSchemaOnly(targetPool: Pool = pgPool!): Promis
         verified_at TIMESTAMPTZ,
         is_active INTEGER NOT NULL DEFAULT 0,
         instructions TEXT NOT NULL DEFAULT '',
-        min_deposit DOUBLE PRECISION NOT NULL DEFAULT 500,
+        min_deposit DOUBLE PRECISION NOT NULL DEFAULT 200,
         max_deposit DOUBLE PRECISION NOT NULL DEFAULT 50000,
         display_order INTEGER NOT NULL DEFAULT 1,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -1171,7 +1171,7 @@ function initSqliteSchemaAndMigrations(conn: Database.Database) {
       verified_at TEXT,
       is_active INTEGER NOT NULL DEFAULT 0,
       instructions TEXT NOT NULL DEFAULT '',
-      min_deposit REAL NOT NULL DEFAULT 500,
+      min_deposit REAL NOT NULL DEFAULT 200,
       max_deposit REAL NOT NULL DEFAULT 50000,
       display_order INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1778,8 +1778,9 @@ export async function seedInitialData(): Promise<void> {
 
   // 2. System Settings
   const defaultSettings: Record<string, string> = {
-    min_deposit: '500',
+    min_deposit: '200',
     max_deposit: '50000',
+    min_withdrawal: '300',
     min_trade: '30',
     max_trade: '3000',
     demo_starting_balance: '10000',
@@ -1799,6 +1800,12 @@ export async function seedInitialData(): Promise<void> {
   for (const [k, v] of Object.entries(defaultSettings)) {
     await db.run('INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING', k, v);
   }
+
+  // Upgrade untouched legacy default min_deposit ('500' with updated_by_admin_id IS NULL) to '200'
+  // without ever overwriting values explicitly configured by an administrator.
+  await db.run(
+    "UPDATE system_settings SET value = '200' WHERE key = 'min_deposit' AND value = '500' AND updated_by_admin_id IS NULL"
+  );
 
   // 3. Payment Methods
   const pmCountRow = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM payment_methods');
@@ -1820,7 +1827,7 @@ export async function seedInitialData(): Promise<void> {
       'PENDING_VERIFICATION',
       0,
       'Open Binance Pay -> Send via UID -> Enter the configured UID, transfer the exact BDT equivalent, and submit your Binance Order / TxID for admin verification.',
-      500,
+      200,
       50000,
       1
     );
@@ -1833,8 +1840,8 @@ export async function seedInitialData(): Promise<void> {
       'PERSONAL_UNVERIFIED',
       'PENDING_VERIFICATION',
       0,
-      'Send payment through an authorized bKash merchant/commercial channel once verified by Admin. Enter the exact BDT amount (৳500–৳50,000) and your bKash TrxID.',
-      500,
+      'Send payment through an authorized bKash merchant/commercial channel once verified by Admin. Enter the exact BDT amount (৳200–৳50,000) and your bKash TrxID.',
+      200,
       50000,
       2
     );
@@ -1847,8 +1854,8 @@ export async function seedInitialData(): Promise<void> {
       'PERSONAL_UNVERIFIED',
       'PENDING_VERIFICATION',
       0,
-      'Send payment through an authorized Nagad commercial channel once verified by Admin. Enter the exact BDT amount (৳500–৳50,000) and your Nagad TxnID.',
-      500,
+      'Send payment through an authorized Nagad commercial channel once verified by Admin. Enter the exact BDT amount (৳200–৳50,000) and your Nagad TxnID.',
+      200,
       50000,
       3
     );
@@ -1861,8 +1868,8 @@ export async function seedInitialData(): Promise<void> {
       'PERSONAL_UNVERIFIED',
       'PENDING_VERIFICATION',
       0,
-      'Send payment through an authorized Rocket commercial channel once verified by Admin. Enter the exact BDT amount (৳500–৳50,000) and your Rocket Transaction ID.',
-      500,
+      'Send payment through an authorized Rocket commercial channel once verified by Admin. Enter the exact BDT amount (৳200–৳50,000) and your Rocket Transaction ID.',
+      200,
       50000,
       4
     );
@@ -1884,7 +1891,7 @@ export async function seedInitialData(): Promise<void> {
       'PENDING_VERIFICATION',
       0,
       'Provide your Bank Name, Branch, Account Holder Name, and Bank Account Number for manual Real Wallet withdrawal payouts.',
-      500,
+      200,
       50000,
       5
     );

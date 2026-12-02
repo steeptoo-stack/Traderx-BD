@@ -28,12 +28,20 @@ export const WalletPage: React.FC<WalletPageProps> = ({
   onRefreshUser,
   onNavigateDeposit,
 }) => {
+  const minWithdrawalLimit = limits.minWithdrawal > 0 ? limits.minWithdrawal : 300;
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [wMethodId, setWMethodId] = useState<number>(paymentMethods[0]?.id || 0);
   const [wAccount, setWAccount] = useState('');
-  const [wAmount, setWAmount] = useState('500');
+  const [wAmount, setWAmount] = useState(String(minWithdrawalLimit));
+  const [wAmountTouched, setWAmountTouched] = useState(false);
   const [wStatus, setWStatus] = useState<string | null>(null);
   const [wError, setWError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!wAmountTouched) {
+      setWAmount(String(minWithdrawalLimit));
+    }
+  }, [minWithdrawalLimit, wAmountTouched]);
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -98,12 +106,23 @@ export const WalletPage: React.FC<WalletPageProps> = ({
     e.preventDefault();
     setWError(null);
     setWStatus(null);
+    const parsedAmount = Number(wAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount < minWithdrawalLimit) {
+      setWError(`Minimum withdrawal amount is ${formatBDT(minWithdrawalLimit)}.`);
+      return;
+    }
+    if (parsedAmount > availableReal) {
+      setWError(
+        `Requested amount exceeds Available Withdrawal Balance (${formatBDT(availableReal, true)}).`
+      );
+      return;
+    }
     try {
       const res = await api.user.submitWithdrawal({
         walletType: 'REAL',
         paymentMethodId: wMethodId,
         destinationAccount: wAccount,
-        amount: Number(wAmount),
+        amount: parsedAmount,
       });
       setWStatus(res.message);
       setWAccount('');
@@ -305,7 +324,7 @@ export const WalletPage: React.FC<WalletPageProps> = ({
 
         <div className="lg:col-span-6 bg-[#111827] border border-slate-800/80 rounded-lg p-5 space-y-4">
           <h3 className="text-sm font-display font-semibold text-slate-100">
-            Real Wallet Withdrawal Request (Min {formatBDT(limits.minDeposit)})
+            Real Wallet Withdrawal Request (Min {formatBDT(minWithdrawalLimit)})
           </h3>
           <form onSubmit={handleRealWithdraw} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -338,9 +357,13 @@ export const WalletPage: React.FC<WalletPageProps> = ({
                 <label className="block text-xs text-slate-400 mb-1">Amount (৳)</label>
                 <input
                   type="number"
-                  min={limits.minDeposit}
+                  min={minWithdrawalLimit}
                   value={wAmount}
-                  onChange={(e) => setWAmount(e.target.value)}
+                  onChange={(e) => {
+                    setWAmountTouched(true);
+                    setWAmount(e.target.value);
+                    setWError(null);
+                  }}
                   required
                   className="w-full bg-[#0A0E17] border border-slate-700/80 rounded-lg px-3 py-2 text-xs font-mono tabular-nums text-slate-100 outline-none"
                 />

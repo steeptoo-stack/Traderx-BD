@@ -97,13 +97,23 @@ publicAndUserRouter.get(
       'SELECT id, symbol, name, category, payout_rate, base_price FROM assets WHERE is_active = 1 ORDER BY id ASC'
     );
 
+    const minDepositVal = Number(settings.min_deposit);
+    const maxDepositVal = Number(settings.max_deposit);
+    const minWithdrawalVal = Number(settings.min_withdrawal);
+    const minTradeVal = Number(settings.min_trade);
+    const maxTradeVal = Number(settings.max_trade);
+    const demoStartVal = Number(settings.demo_starting_balance);
+
     res.json({
       limits: {
-        minDeposit: Number(settings.min_deposit || 500),
-        maxDeposit: Number(settings.max_deposit || 50000),
-        minTrade: Number(settings.min_trade || 30),
-        maxTrade: Number(settings.max_trade || 3000),
-        demoStartingBalance: Number(settings.demo_starting_balance || 10000),
+        minDeposit: Number.isFinite(minDepositVal) && minDepositVal > 0 ? minDepositVal : 200,
+        maxDeposit: Number.isFinite(maxDepositVal) && maxDepositVal > 0 ? maxDepositVal : 50000,
+        minWithdrawal:
+          Number.isFinite(minWithdrawalVal) && minWithdrawalVal > 0 ? minWithdrawalVal : 300,
+        minTrade: Number.isFinite(minTradeVal) && minTradeVal > 0 ? minTradeVal : 30,
+        maxTrade: Number.isFinite(maxTradeVal) && maxTradeVal > 0 ? maxTradeVal : 3000,
+        demoStartingBalance:
+          Number.isFinite(demoStartVal) && demoStartVal >= 0 ? demoStartVal : 10000,
       },
       compliance: {
         realMoneyEnabled: settings.real_money_enabled === 'true',
@@ -1722,12 +1732,26 @@ publicAndUserRouter.post(
     }
 
     const parsedAmount = Number(amount);
-    const minDeposit = await getNumericSetting('min_deposit', 500);
+    const minDeposit = await getNumericSetting('min_deposit', 200);
     const maxDeposit = await getNumericSetting('max_deposit', 50000);
 
-    if (!Number.isFinite(parsedAmount) || parsedAmount < minDeposit || parsedAmount > maxDeposit) {
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       res.status(400).json({
-        error: `Deposit amount must be between ৳${minDeposit.toLocaleString('en-BD')} and ৳${maxDeposit.toLocaleString('en-BD')}.`,
+        error: `Please enter a valid deposit amount. Minimum deposit amount is ৳${minDeposit.toLocaleString('en-BD')}.`,
+      });
+      return;
+    }
+
+    const cleanAmount = Number(parsedAmount.toFixed(2));
+    if (cleanAmount < minDeposit) {
+      res.status(400).json({
+        error: `Minimum deposit amount is ৳${minDeposit.toLocaleString('en-BD')}. Deposit amount must be between ৳${minDeposit.toLocaleString('en-BD')} and ৳${maxDeposit.toLocaleString('en-BD')}.`,
+      });
+      return;
+    }
+    if (cleanAmount > maxDeposit) {
+      res.status(400).json({
+        error: `Maximum deposit amount is ৳${maxDeposit.toLocaleString('en-BD')}. Deposit amount must be between ৳${minDeposit.toLocaleString('en-BD')} and ৳${maxDeposit.toLocaleString('en-BD')}.`,
       });
       return;
     }
@@ -1802,7 +1826,7 @@ publicAndUserRouter.post(
           userId,
           method.id,
           method.name,
-          parsedAmount,
+          cleanAmount,
           cleanSender,
           cleanTxId,
           validatedScreenshot
@@ -1812,13 +1836,13 @@ publicAndUserRouter.post(
           `INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
            VALUES ('USER', ?, 'DEPOSIT_SUBMITTED', 'Deposit Request Submitted', ?)`,
           userId,
-          `Deposit Request #${depositId} for ৳${parsedAmount.toLocaleString('en-BD')} via ${method.name} (TxID: ${cleanTxId}) is waiting for Admin Verification.`
+          `Deposit Request #${depositId} for ৳${cleanAmount.toLocaleString('en-BD')} via ${method.name} (TxID: ${cleanTxId}) is waiting for Admin Verification.`
         );
 
         await tx.run(
           `INSERT INTO notifications (recipient_type, recipient_id, category, title, message)
            VALUES ('ADMIN', 0, 'NEW_DEPOSIT_REQUEST', 'New Deposit Request Pending', ?)`,
-          `${req.user!.username} (${req.user!.account_uid}) submitted a ৳${parsedAmount.toLocaleString('en-BD')} deposit via ${method.name} from ${cleanSender} (TxID: ${cleanTxId}).`
+          `${req.user!.username} (${req.user!.account_uid}) submitted a ৳${cleanAmount.toLocaleString('en-BD')} deposit via ${method.name} from ${cleanSender} (TxID: ${cleanTxId}).`
         );
       });
     } catch (err: unknown) {
@@ -1834,7 +1858,7 @@ publicAndUserRouter.post(
       status: 'PENDING',
       deposit: {
         id: depositId,
-        amount: parsedAmount,
+        amount: cleanAmount,
         paymentMethodName: method.name,
         senderAccount: cleanSender,
         transactionId: cleanTxId,
@@ -1896,14 +1920,20 @@ publicAndUserRouter.post(
     }
 
     const parsedAmount = Number(amount);
-    const minWithdrawal = await getNumericSetting('min_deposit', 500);
-    if (!Number.isFinite(parsedAmount) || parsedAmount < minWithdrawal) {
+    const minWithdrawal = await getNumericSetting('min_withdrawal', 300);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       res.status(400).json({
-        error: `Minimum withdrawal request is ৳${minWithdrawal.toLocaleString('en-BD')}.`,
+        error: `Please enter a valid withdrawal amount. Minimum withdrawal amount is ৳${minWithdrawal.toLocaleString('en-BD')}.`,
       });
       return;
     }
     const cleanAmount = Number(parsedAmount.toFixed(2));
+    if (cleanAmount < minWithdrawal) {
+      res.status(400).json({
+        error: `Minimum withdrawal amount is ৳${minWithdrawal.toLocaleString('en-BD')}.`,
+      });
+      return;
+    }
 
     if (
       typeof destinationAccount !== 'string' ||

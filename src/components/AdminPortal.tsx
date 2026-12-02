@@ -81,7 +81,7 @@ const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: React.Component
   { key: 'SECURITY', label: 'Admin Security', icon: Lock },
   { key: 'AUDIT_LOGS', label: 'Audit Logs', icon: FileText },
   { key: 'PLATFORM_SETTINGS', label: 'Platform Settings', icon: Settings },
-  { key: 'DEPOSIT_LIMITS', label: 'Deposit Limits', icon: SlidersHorizontal },
+  { key: 'DEPOSIT_LIMITS', label: 'Deposit & Withdrawal Limits', icon: SlidersHorizontal },
   { key: 'TRADING_LIMITS', label: 'Trading Limits', icon: SlidersHorizontal },
 ];
 

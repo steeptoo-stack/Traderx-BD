@@ -28,14 +28,22 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
   onRefreshUser,
   onNavigateProfile,
 }) => {
+  const minWithdrawalLimit = limits.minWithdrawal > 0 ? limits.minWithdrawal : 300;
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [methodId, setMethodId] = useState<number>(paymentMethods[0]?.id || 0);
   const [destinationAccount, setDestinationAccount] = useState('');
-  const [amountInput, setAmountInput] = useState(String(limits.minDeposit || 500));
+  const [amountInput, setAmountInput] = useState(String(minWithdrawalLimit));
+  const [amountTouched, setAmountTouched] = useState(false);
   const [noteInput, setNoteInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!amountTouched) {
+      setAmountInput(String(minWithdrawalLimit));
+    }
+  }, [minWithdrawalLimit, amountTouched]);
 
   useEffect(() => {
     if (!methodId && paymentMethods.length > 0) {
@@ -85,14 +93,21 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
 
   const selectedMethod = paymentMethods.find((m) => m.id === methodId);
 
+  const parsedInputAmount = Number(amountInput);
+  const isBelowMinWithdrawal =
+    amountInput !== '' &&
+    (!Number.isFinite(parsedInputAmount) ||
+      parsedInputAmount <= 0 ||
+      parsedInputAmount < minWithdrawalLimit);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setStatusMsg(null);
 
     const parsedAmount = Number(amountInput);
-    if (!Number.isFinite(parsedAmount) || parsedAmount < limits.minDeposit) {
-      setErrorMsg(`Minimum withdrawal amount is ${formatBDT(limits.minDeposit)}.`);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount < minWithdrawalLimit) {
+      setErrorMsg(`Minimum withdrawal amount is ${formatBDT(minWithdrawalLimit)}.`);
       return;
     }
     if (parsedAmount > availableBalance) {
@@ -204,7 +219,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
             </h2>
           </div>
           <span className="text-xs font-mono text-slate-400">
-            Min {formatBDT(limits.minDeposit)}
+            Min {formatBDT(minWithdrawalLimit)}
           </span>
         </div>
 
@@ -262,14 +277,23 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
               <input
                 id="withdraw-amount"
                 type="number"
-                min={limits.minDeposit}
+                min={minWithdrawalLimit}
                 step="50"
                 value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
+                onChange={(e) => {
+                  setAmountTouched(true);
+                  setAmountInput(e.target.value);
+                  setErrorMsg(null);
+                }}
                 required
                 className="w-full min-h-[44px] bg-[#0A0E17] border border-slate-700/80 focus:border-blue-500 rounded-xl pl-8 pr-3.5 py-2.5 text-sm font-mono tabular-nums text-slate-100 outline-none"
               />
             </div>
+            {isBelowMinWithdrawal && (
+              <p className="mt-1.5 text-xs text-rose-400">
+                Minimum withdrawal amount is {formatBDT(minWithdrawalLimit)}.
+              </p>
+            )}
           </div>
         </div>
 
