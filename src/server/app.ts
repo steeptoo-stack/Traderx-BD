@@ -1,15 +1,18 @@
 import express from 'express';
-import { db, initDatabase } from './db.ts';
+import { db, getDatabaseRuntimeInfo, initDatabase } from './db.ts';
 import { publicAndUserRouter } from './routes/publicAndUserRoutes.ts';
 import { adminRouter } from './routes/adminRoutes.ts';
 
-let dbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
 
-export function ensureDatabaseInitialized() {
-  if (!dbInitialized) {
-    initDatabase();
-    dbInitialized = true;
+export async function ensureDatabaseInitialized(): Promise<void> {
+  if (!dbInitPromise) {
+    dbInitPromise = initDatabase().catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
   }
+  return dbInitPromise;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -62,8 +65,6 @@ export function isOriginAllowedForRequest(
 }
 
 export function createApiApp() {
-  ensureDatabaseInitialized();
-
   if (
     process.env.NODE_ENV === 'production' &&
     (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 16)
@@ -102,16 +103,29 @@ export function createApiApp() {
     next();
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.use('/api', (_req, _res, next) => {
+    ensureDatabaseInitialized()
+      .then(() => next())
+      .catch(next);
+  });
+
+  app.get('/api/health', async (_req, res) => {
+    const runtime = getDatabaseRuntimeInfo();
     try {
-      const row = db.prepare('SELECT 1 as ok').get() as { ok: number } | undefined;
+      const row = await db.get<{ ok: number }>('SELECT 1 as ok');
       res.json({
         status: row?.ok === 1 ? 'ok' : 'degraded',
         service: 'TRADERX BD',
         database: row?.ok === 1 ? 'connected' : 'unavailable',
+        databaseEngine: runtime.engine,
       });
     } catch {
-      res.status(500).json({ status: 'error', service: 'TRADERX BD', database: 'error' });
+      res.status(500).json({
+        status: 'error',
+        service: 'TRADERX BD',
+        database: 'error',
+        databaseEngine: runtime.engine,
+      });
     }
   });
 

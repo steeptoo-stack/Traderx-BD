@@ -4,16 +4,27 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer } from 'ws';
-import { createApiApp } from './src/server/app.ts';
+import { createApiApp, ensureDatabaseInitialized } from './src/server/app.ts';
+import { db, getDatabaseRuntimeInfo } from './src/server/db.ts';
 import { marketEngine } from './src/server/market.ts';
 
 async function startServer() {
+  await ensureDatabaseInitialized();
+  const runtime = getDatabaseRuntimeInfo();
+  console.log(
+    `[TRADERX BD] Database initialized (${runtime.engine}${
+      runtime.engine === 'postgresql'
+        ? `, ${runtime.pooled ? 'pooled' : 'direct'}, ${runtime.sslEnabled ? 'SSL' : 'non-SSL'}`
+        : `, ${runtime.sqlitePath}`
+    })`
+  );
+
   const app = createApiApp();
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
   marketEngine.attachWebSocketServer(wss);
-  marketEngine.start();
+  await marketEngine.start();
 
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -47,6 +58,23 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`TRADERX BD server running on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[TRADERX BD] Received ${signal}. Flushing pending market data...`);
+    try {
+      await marketEngine.stopAndFlush();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await db.getPgPool()?.end().catch(() => {});
+    } finally {
+      process.exit(0);
+    }
+  };
+
+  process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

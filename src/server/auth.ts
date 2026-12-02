@@ -1,7 +1,7 @@
 import crypto from 'crypto';
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import QRCode from 'qrcode';
-import { db, verifyPasswordSync } from './db.ts';
+import { type DbExecutor, db, sqlUnixNow, verifyPasswordSync } from './db.ts';
 
 // Ephemeral fallback only when SESSION_SECRET env var is unset
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -16,6 +16,14 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+  };
 }
 
 export interface UserTokenPayload {
@@ -37,10 +45,10 @@ export interface AdminTokenPayload {
 
 export const USER_SESSION_COOKIE = 'traderx_user_sid';
 export const ADMIN_SESSION_COOKIE = 'traderx_admin_sid';
-export const USER_ACCESS_TTL_MS = 60 * 60 * 1000; // 1 hour short-lived Bearer access token
-export const ADMIN_ACCESS_TTL_MS = 30 * 60 * 1000; // 30 minute short-lived Admin Bearer access token
-export const USER_SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days persistent HttpOnly session
-export const ADMIN_SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days persistent Admin HttpOnly session
+export const USER_ACCESS_TTL_MS = 60 * 60 * 1000;
+export const ADMIN_ACCESS_TTL_MS = 30 * 60 * 1000;
+export const USER_SESSION_TTL_SEC = 30 * 24 * 60 * 60;
+export const ADMIN_SESSION_TTL_SEC = 7 * 24 * 60 * 60;
 
 export function signToken(payload: UserTokenPayload | AdminTokenPayload): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -265,11 +273,12 @@ export function verifyCookieMutationOrigin(req: Request): boolean {
   return false;
 }
 
-export function createUserSession(
+export async function createUserSession(
   userId: number,
   tokenVersion: number,
-  req: Request
-): string {
+  req: Request,
+  executor: DbExecutor = db
+): Promise<string> {
   const rawToken = crypto.randomBytes(48).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -277,29 +286,39 @@ export function createUserSession(
   const ua = String(req.headers['user-agent'] || '').slice(0, 250);
   const ip = String(req.ip || '').slice(0, 64);
 
-  db.prepare(
+  await executor.run(
     `INSERT INTO user_sessions (user_id, token_hash, token_version, expires_at, user_agent, ip_address, last_used_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(userId, tokenHash, tokenVersion, expiresAt, ua, ip, nowSec, nowSec);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    userId,
+    tokenHash,
+    tokenVersion,
+    expiresAt,
+    ua,
+    ip,
+    nowSec,
+    nowSec
+  );
 
   return rawToken;
 }
 
-export function revokeUserSessionByToken(rawToken: string | undefined) {
+export async function revokeUserSessionByToken(rawToken: string | undefined, executor: DbExecutor = db) {
   if (!rawToken) return;
   const tokenHash = hashSessionToken(rawToken);
-  db.prepare(
-    'UPDATE user_sessions SET revoked_at = unixepoch() WHERE token_hash = ? AND revoked_at IS NULL'
-  ).run(tokenHash);
+  await executor.run(
+    `UPDATE user_sessions SET revoked_at = ${sqlUnixNow()} WHERE token_hash = ? AND revoked_at IS NULL`,
+    tokenHash
+  );
 }
 
-export function revokeAllUserSessions(userId: number) {
-  db.prepare(
-    'UPDATE user_sessions SET revoked_at = unixepoch() WHERE user_id = ? AND revoked_at IS NULL'
-  ).run(userId);
+export async function revokeAllUserSessions(userId: number, executor: DbExecutor = db) {
+  await executor.run(
+    `UPDATE user_sessions SET revoked_at = ${sqlUnixNow()} WHERE user_id = ? AND revoked_at IS NULL`,
+    userId
+  );
 }
 
-export function validateAndRefreshUserSession(rawToken: string):
+export async function validateAndRefreshUserSession(rawToken: string): Promise<
   | {
       ok: true;
       token: string;
@@ -310,38 +329,36 @@ export function validateAndRefreshUserSession(rawToken: string):
       role: 'USER';
       isDemoSandbox: number;
     }
-  | { ok: false; status: number; error: string } {
+  | { ok: false; status: number; error: string }
+> {
   const tokenHash = hashSessionToken(rawToken);
   const nowSec = Math.floor(Date.now() / 1000);
-  const row = db
-    .prepare(
-      `SELECT s.id as session_id, s.token_version as session_tv, s.expires_at, s.revoked_at,
-              u.id, u.account_uid, u.username, u.email, u.status, u.status_reason,
-              u.is_permanently_restricted, u.is_deleted, u.is_demo_sandbox, u.token_version
-       FROM user_sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as
-    | {
-        session_id: number;
-        session_tv: number;
-        expires_at: number;
-        revoked_at: number | null;
-        id: number;
-        account_uid: string;
-        username: string;
-        email: string;
-        status: string;
-        status_reason: string;
-        is_permanently_restricted: number;
-        is_deleted: number;
-        is_demo_sandbox: number;
-        token_version: number;
-      }
-    | undefined;
+  const row = await db.get<{
+    session_id: number;
+    session_tv: number;
+    expires_at: number;
+    revoked_at: number | null;
+    id: number;
+    account_uid: string;
+    username: string;
+    email: string;
+    status: string;
+    status_reason: string;
+    is_permanently_restricted: number;
+    is_deleted: number;
+    is_demo_sandbox: number;
+    token_version: number;
+  }>(
+    `SELECT s.id as session_id, s.token_version as session_tv, s.expires_at, s.revoked_at,
+            u.id, u.account_uid, u.username, u.email, u.status, u.status_reason,
+            u.is_permanently_restricted, u.is_deleted, u.is_demo_sandbox, u.token_version
+     FROM user_sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    tokenHash
+  );
 
-  if (!row || row.revoked_at !== null || row.expires_at <= nowSec) {
+  if (!row || row.revoked_at !== null || Number(row.expires_at) <= nowSec) {
     return { ok: false, status: 401, error: 'Session expired or signed out. Please sign in again.' };
   }
   if (row.is_deleted === 1) {
@@ -368,7 +385,8 @@ export function validateAndRefreshUserSession(rawToken: string):
   }
 
   const nextExpires = nowSec + USER_SESSION_TTL_SEC;
-  db.prepare('UPDATE user_sessions SET last_used_at = ?, expires_at = ? WHERE id = ?').run(
+  await db.run(
+    'UPDATE user_sessions SET last_used_at = ?, expires_at = ? WHERE id = ?',
     nowSec,
     nextExpires,
     row.session_id
@@ -394,11 +412,12 @@ export function validateAndRefreshUserSession(rawToken: string):
   };
 }
 
-export function createAdminSession(
+export async function createAdminSession(
   adminId: number,
   tokenVersion: number,
-  req: Request
-): string {
+  req: Request,
+  executor: DbExecutor = db
+): Promise<string> {
   const rawToken = crypto.randomBytes(48).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -406,29 +425,39 @@ export function createAdminSession(
   const ua = String(req.headers['user-agent'] || '').slice(0, 250);
   const ip = String(req.ip || '').slice(0, 64);
 
-  db.prepare(
+  await executor.run(
     `INSERT INTO admin_sessions (admin_id, token_hash, token_version, expires_at, user_agent, ip_address, last_used_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(adminId, tokenHash, tokenVersion, expiresAt, ua, ip, nowSec, nowSec);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    adminId,
+    tokenHash,
+    tokenVersion,
+    expiresAt,
+    ua,
+    ip,
+    nowSec,
+    nowSec
+  );
 
   return rawToken;
 }
 
-export function revokeAdminSessionByToken(rawToken: string | undefined) {
+export async function revokeAdminSessionByToken(rawToken: string | undefined, executor: DbExecutor = db) {
   if (!rawToken) return;
   const tokenHash = hashSessionToken(rawToken);
-  db.prepare(
-    'UPDATE admin_sessions SET revoked_at = unixepoch() WHERE token_hash = ? AND revoked_at IS NULL'
-  ).run(tokenHash);
+  await executor.run(
+    `UPDATE admin_sessions SET revoked_at = ${sqlUnixNow()} WHERE token_hash = ? AND revoked_at IS NULL`,
+    tokenHash
+  );
 }
 
-export function revokeAllAdminSessions(adminId: number) {
-  db.prepare(
-    'UPDATE admin_sessions SET revoked_at = unixepoch() WHERE admin_id = ? AND revoked_at IS NULL'
-  ).run(adminId);
+export async function revokeAllAdminSessions(adminId: number, executor: DbExecutor = db) {
+  await executor.run(
+    `UPDATE admin_sessions SET revoked_at = ${sqlUnixNow()} WHERE admin_id = ? AND revoked_at IS NULL`,
+    adminId
+  );
 }
 
-export function validateAndRefreshAdminSession(rawToken: string):
+export async function validateAndRefreshAdminSession(rawToken: string): Promise<
   | {
       ok: true;
       token: string;
@@ -441,37 +470,35 @@ export function validateAndRefreshAdminSession(rawToken: string):
         permissions: string[];
       };
     }
-  | { ok: false; status: number; error: string } {
+  | { ok: false; status: number; error: string }
+> {
   const tokenHash = hashSessionToken(rawToken);
   const nowSec = Math.floor(Date.now() / 1000);
-  const row = db
-    .prepare(
-      `SELECT s.id as session_id, s.token_version as session_tv, s.expires_at, s.revoked_at,
-              a.id, a.username, a.email, a.is_active, a.totp_enabled, a.token_version,
-              r.name as role_name, r.permissions_json
-       FROM admin_sessions s
-       JOIN admin_users a ON a.id = s.admin_id
-       JOIN admin_roles r ON a.role_id = r.id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as
-    | {
-        session_id: number;
-        session_tv: number;
-        expires_at: number;
-        revoked_at: number | null;
-        id: number;
-        username: string;
-        email: string;
-        is_active: number;
-        totp_enabled: number;
-        token_version: number;
-        role_name: string;
-        permissions_json: string;
-      }
-    | undefined;
+  const row = await db.get<{
+    session_id: number;
+    session_tv: number;
+    expires_at: number;
+    revoked_at: number | null;
+    id: number;
+    username: string;
+    email: string;
+    is_active: number;
+    totp_enabled: number;
+    token_version: number;
+    role_name: string;
+    permissions_json: string;
+  }>(
+    `SELECT s.id as session_id, s.token_version as session_tv, s.expires_at, s.revoked_at,
+            a.id, a.username, a.email, a.is_active, a.totp_enabled, a.token_version,
+            r.name as role_name, r.permissions_json
+     FROM admin_sessions s
+     JOIN admin_users a ON a.id = s.admin_id
+     JOIN admin_roles r ON a.role_id = r.id
+     WHERE s.token_hash = ?`,
+    tokenHash
+  );
 
-  if (!row || row.revoked_at !== null || row.expires_at <= nowSec) {
+  if (!row || row.revoked_at !== null || Number(row.expires_at) <= nowSec) {
     return { ok: false, status: 401, error: 'Administrator session expired or signed out.' };
   }
   if (!row.is_active) {
@@ -489,7 +516,8 @@ export function validateAndRefreshAdminSession(rawToken: string):
   }
 
   const nextExpires = nowSec + ADMIN_SESSION_TTL_SEC;
-  db.prepare('UPDATE admin_sessions SET last_used_at = ?, expires_at = ? WHERE id = ?').run(
+  await db.run(
+    'UPDATE admin_sessions SET last_used_at = ?, expires_at = ? WHERE id = ?',
     nowSec,
     nextExpires,
     row.session_id
@@ -518,31 +546,34 @@ export function validateAndRefreshAdminSession(rawToken: string):
   };
 }
 
-export function checkAuthRateLimit(
+export async function checkAuthRateLimit(
   key: string,
   maxRequests: number,
   windowSeconds: number
-): { allowed: boolean; retryAfterSec: number } {
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
   const nowSec = Math.floor(Date.now() / 1000);
-  const existing = db
-    .prepare('SELECT count, window_start FROM auth_rate_limits WHERE key = ?')
-    .get(key) as { count: number; window_start: number } | undefined;
+  const existing = await db.get<{ count: number; window_start: number }>(
+    'SELECT count, window_start FROM auth_rate_limits WHERE key = ?',
+    key
+  );
 
-  if (!existing || nowSec - existing.window_start >= windowSeconds) {
-    db.prepare(
+  if (!existing || nowSec - Number(existing.window_start) >= windowSeconds) {
+    await db.run(
       `INSERT INTO auth_rate_limits (key, count, window_start)
        VALUES (?, 1, ?)
-       ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start`
-    ).run(key, nowSec);
+       ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start`,
+      key,
+      nowSec
+    );
     return { allowed: true, retryAfterSec: 0 };
   }
 
   if (existing.count >= maxRequests) {
-    const retryAfterSec = Math.max(1, windowSeconds - (nowSec - existing.window_start));
+    const retryAfterSec = Math.max(1, windowSeconds - (nowSec - Number(existing.window_start)));
     return { allowed: false, retryAfterSec };
   }
 
-  db.prepare('UPDATE auth_rate_limits SET count = count + 1 WHERE key = ?').run(key);
+  await db.run('UPDATE auth_rate_limits SET count = count + 1 WHERE key = ?', key);
   return { allowed: true, retryAfterSec: 0 };
 }
 
@@ -614,81 +645,80 @@ export function formatAccountBlockedMessage(user: {
 }
 
 export function requireUser(req: AuthedRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  const payload = verifyToken(token);
-  if (!payload || payload.kind !== 'user') {
-    res.status(401).json({ error: 'Invalid or expired user session.' });
-    return;
-  }
-  const user = db
-    .prepare(
+  (async () => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const token = authHeader.slice(7).trim();
+    const payload = verifyToken(token);
+    if (!payload || payload.kind !== 'user') {
+      res.status(401).json({ error: 'Invalid or expired user session.' });
+      return;
+    }
+    const user = await db.get<{
+      id: number;
+      account_uid: string;
+      username: string;
+      email: string;
+      status: string;
+      status_reason: string;
+      is_permanently_restricted: number;
+      account_permissions_json: string;
+      kyc_status: string;
+      is_demo_sandbox: number;
+      is_deleted: number;
+      deleted_at: string | null;
+      token_version: number;
+      created_at: string;
+    }>(
       `SELECT id, account_uid, username, email, status, status_reason, is_permanently_restricted,
               account_permissions_json, kyc_status, is_demo_sandbox, is_deleted, deleted_at,
               token_version, created_at
-       FROM users WHERE id = ?`
-    )
-    .get(payload.userId) as
-    | {
-        id: number;
-        account_uid: string;
-        username: string;
-        email: string;
-        status: string;
-        status_reason: string;
-        is_permanently_restricted: number;
-        account_permissions_json: string;
-        kyc_status: string;
-        is_demo_sandbox: number;
-        is_deleted: number;
-        deleted_at: string | null;
-        token_version: number;
-        created_at: string;
-      }
-    | undefined;
+       FROM users WHERE id = ?`,
+      payload.userId
+    );
 
-  if (!user) {
-    res.status(401).json({ error: 'Session is no longer valid. Please sign in again.' });
-    return;
-  }
+    if (!user) {
+      res.status(401).json({ error: 'Session is no longer valid. Please sign in again.' });
+      return;
+    }
 
-  if (user.is_deleted === 1) {
-    res.status(403).json({
-      error: 'This account has been permanently deleted and can no longer be accessed.',
-    });
-    return;
-  }
+    if (user.is_deleted === 1) {
+      res.status(403).json({
+        error: 'This account has been permanently deleted and can no longer be accessed.',
+      });
+      return;
+    }
 
-  const normalizedStatus = String(user.status || '').trim().toUpperCase();
-  if (user.is_permanently_restricted === 1 || normalizedStatus !== 'ACTIVE') {
-    res.status(403).json({
-      error: formatAccountBlockedMessage({
-        status: normalizedStatus || 'UNAVAILABLE',
-        status_reason: user.status_reason,
-        is_permanently_restricted: user.is_permanently_restricted,
-      }),
-    });
-    return;
-  }
+    const normalizedStatus = String(user.status || '').trim().toUpperCase();
+    if (user.is_permanently_restricted === 1 || normalizedStatus !== 'ACTIVE') {
+      res.status(403).json({
+        error: formatAccountBlockedMessage({
+          status: normalizedStatus || 'UNAVAILABLE',
+          status_reason: user.status_reason,
+          is_permanently_restricted: user.is_permanently_restricted,
+        }),
+      });
+      return;
+    }
 
-  const tokenVersion = typeof payload.tv === 'number' ? payload.tv : 1;
-  if (tokenVersion !== user.token_version) {
-    res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
-    return;
-  }
-  req.user = {
-    ...user,
-    status: normalizedStatus,
-    permissions: parseAccountPermissions(user.account_permissions_json),
-  };
-  next();
+    const tokenVersion = typeof payload.tv === 'number' ? payload.tv : 1;
+    if (tokenVersion !== user.token_version) {
+      res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
+      return;
+    }
+    req.user = {
+      ...user,
+      status: normalizedStatus,
+      permissions: parseAccountPermissions(user.account_permissions_json),
+    };
+    next();
+  })().catch(next);
 }
 
-function loadAndVerifyAdmin(req: AuthedRequest, res: Response): boolean {
+async function loadAndVerifyAdmin(req: AuthedRequest, res: Response): Promise<boolean> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Administrator authentication required.' });
@@ -700,24 +730,21 @@ function loadAndVerifyAdmin(req: AuthedRequest, res: Response): boolean {
     res.status(401).json({ error: 'Invalid or expired administrator session.' });
     return false;
   }
-  const row = db
-    .prepare(`
-      SELECT a.id, a.username, a.email, a.is_active, a.token_version, r.name as role_name, r.permissions_json
-      FROM admin_users a
-      JOIN admin_roles r ON a.role_id = r.id
-      WHERE a.id = ?
-    `)
-    .get(payload.adminId) as
-    | {
-        id: number;
-        username: string;
-        email: string;
-        is_active: number;
-        token_version: number;
-        role_name: string;
-        permissions_json: string;
-      }
-    | undefined;
+  const row = await db.get<{
+    id: number;
+    username: string;
+    email: string;
+    is_active: number;
+    token_version: number;
+    role_name: string;
+    permissions_json: string;
+  }>(
+    `SELECT a.id, a.username, a.email, a.is_active, a.token_version, r.name as role_name, r.permissions_json
+     FROM admin_users a
+     JOIN admin_roles r ON a.role_id = r.id
+     WHERE a.id = ?`,
+    payload.adminId
+  );
 
   if (!row || !row.is_active) {
     res.status(403).json({ error: 'Administrator account is disabled or missing.' });
@@ -749,49 +776,50 @@ function loadAndVerifyAdmin(req: AuthedRequest, res: Response): boolean {
 
 export function requireAdmin(requiredPermission?: string) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    if (!loadAndVerifyAdmin(req, res)) return;
-    const { permissions, roleName } = req.admin!;
-    if (
-      requiredPermission &&
-      !permissions.includes('*') &&
-      !permissions.includes(requiredPermission)
-    ) {
-      res.status(403).json({
-        error: `Insufficient role permissions (${roleName}). Required: ${requiredPermission}.`,
-      });
-      return;
-    }
-    next();
+    (async () => {
+      if (!(await loadAndVerifyAdmin(req, res))) return;
+      const { permissions, roleName } = req.admin!;
+      if (
+        requiredPermission &&
+        !permissions.includes('*') &&
+        !permissions.includes(requiredPermission)
+      ) {
+        res.status(403).json({
+          error: `Insufficient role permissions (${roleName}). Required: ${requiredPermission}.`,
+        });
+        return;
+      }
+      next();
+    })().catch(next);
   };
 }
 
 export function requireSuperAdmin() {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    if (!loadAndVerifyAdmin(req, res)) return;
-    const { roleName, permissions } = req.admin!;
-    if (roleName !== 'SUPER_ADMIN' || !permissions.includes('*')) {
-      res.status(403).json({
-        error:
-          'Super Admin authority required. Only the verified platform Owner / Super Admin may modify account statuses, restrictions, or permissions.',
-      });
-      return;
-    }
-    next();
+    (async () => {
+      if (!(await loadAndVerifyAdmin(req, res))) return;
+      const { roleName, permissions } = req.admin!;
+      if (roleName !== 'SUPER_ADMIN' || !permissions.includes('*')) {
+        res.status(403).json({
+          error:
+            'Super Admin authority required. Only the verified platform Owner / Super Admin may modify account statuses, restrictions, or permissions.',
+        });
+        return;
+      }
+      next();
+    })().catch(next);
   };
 }
 
-export function verifySuperAdminPassword(adminId: number, candidatePassword: string): boolean {
+export async function verifySuperAdminPassword(adminId: number, candidatePassword: string): Promise<boolean> {
   if (typeof candidatePassword !== 'string' || !candidatePassword) return false;
-  const row = db
-    .prepare(`
-      SELECT a.password_hash, a.is_active, r.name as role_name
-      FROM admin_users a
-      JOIN admin_roles r ON a.role_id = r.id
-      WHERE a.id = ?
-    `)
-    .get(adminId) as
-    | { password_hash: string; is_active: number; role_name: string }
-    | undefined;
+  const row = await db.get<{ password_hash: string; is_active: number; role_name: string }>(
+    `SELECT a.password_hash, a.is_active, r.name as role_name
+     FROM admin_users a
+     JOIN admin_roles r ON a.role_id = r.id
+     WHERE a.id = ?`,
+    adminId
+  );
   if (!row || !row.is_active || row.role_name !== 'SUPER_ADMIN') return false;
 
   const envPw = process.env.ADMIN_INITIAL_PASSWORD?.trim();
@@ -801,17 +829,25 @@ export function verifySuperAdminPassword(adminId: number, candidatePassword: str
   return verifyPasswordSync(candidatePassword, row.password_hash);
 }
 
-export function logAdminAudit(
+export async function logAdminAudit(
   adminId: number | null,
   adminUsername: string,
   action: string,
   targetType: string,
   targetId: string | number,
   details: Record<string, unknown>,
-  ipAddress = ''
+  ipAddress = '',
+  executor: DbExecutor = db
 ) {
-  db.prepare(`
-    INSERT INTO admin_audit_logs (admin_id, admin_username, action, target_type, target_id, details_json, ip_address)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(adminId, adminUsername, action, targetType, String(targetId), JSON.stringify(details), ipAddress);
+  await executor.run(
+    `INSERT INTO admin_audit_logs (admin_id, admin_username, action, target_type, target_id, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    adminId,
+    adminUsername,
+    action,
+    targetType,
+    String(targetId),
+    JSON.stringify(details),
+    ipAddress
+  );
 }
